@@ -256,6 +256,9 @@ final class NotchState: ObservableObject {
     @Published var soundsOn: Bool = UserDefaults.standard.object(forKey: "sounds") as? Bool ?? true {
         didSet { UserDefaults.standard.set(soundsOn, forKey: "sounds") }
     }
+    @Published var showStats: Bool = UserDefaults.standard.object(forKey: "stats") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showStats, forKey: "stats") }
+    }
     var onTrashDrop: ((NSImage) -> Void)?
     var onAction: (() -> Void)?       // a file was opened or revealed
     var onDismiss: (() -> Void)?      // clicked empty space around the split panels
@@ -286,6 +289,15 @@ enum Layout {
     static let dropCard = CGSize(width: 460, height: 132)     // drop-to-save box below the panels
     static let trashSize: CGFloat = 46
     static let trashGap: CGFloat = 10                         // space above the trash bubble
+
+    // System stats panel, to the right of the files.
+    static var statsWidth: CGFloat = 300                      // shrunk in buildPanel on narrow screens
+    static let statsHeight: CGFloat = 336
+    static func statsTop(_ notch: CGSize) -> CGFloat { notch.height + panelTopGap }
+    /// Center of the stats panel, measured from the screen's center.
+    static func statsX(split: Bool) -> CGFloat {
+        (split ? panelGap / 2 + panelWidth : notchWidth / 2) + panelGap + statsWidth / 2
+    }
 }
 
 // MARK: - Views
@@ -778,6 +790,7 @@ struct HeaderButtons: View {
                 }
                 .disabled(installers == 0)
                 Toggle("Sounds", isOn: $state.soundsOn)
+                Toggle("System stats", isOn: $state.showStats)
                 Divider()
                 Button("Quit Downloads Notch") { NSApp.terminate(nil) }
             } label: {
@@ -972,6 +985,7 @@ struct CrumpleView: View {
 struct NotchView: View {
     @ObservedObject var model: DownloadsModel
     @ObservedObject var state: NotchState
+    let stats: SystemStats
     let notch: CGSize
 
     static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
@@ -987,6 +1001,10 @@ struct NotchView: View {
                     .onTapGesture { state.onDismiss?() }
             }
             splitPanels      // sits behind the notch, so closed it is hidden inside it
+            if state.showStats && (state.expanded || state.split) {
+                StatsSide(split: state.split, notch: notch, stats: stats, state: state)
+                    .transition(.scale(scale: 0.9, anchor: .leading).combined(with: .opacity))
+            }
             if state.dragHint && (state.expanded || state.split) {
                 // Drop box below the panels, well away from the top edge of the screen.
                 ZStack {
@@ -1110,6 +1128,407 @@ struct NotchView: View {
     }
 }
 
+// MARK: - System stats (panel to the right of the files while the notch is open)
+
+struct StatsSnapshot {
+    var cpu: Double?, cpuUser: Double?, cpuSystem: Double?
+    var load: Double?
+    var memUsed: UInt64?
+    var memTotal = ProcessInfo.processInfo.physicalMemory
+    var pressure: Int32?                 // 1 normal, 2 warning, 4 critical
+    var swapUsed: UInt64?
+    var gpu: Double?
+    var diskFree: Int64?, diskTotal: Int64?
+    var diskRead: Double?, diskWrite: Double?   // bytes per second
+    var netIn: Double?, netOut: Double?
+    var ip: String?
+    var battery: Int?, charging = false, onAC = false
+    var minutesLeft: Int?
+    var watts: Double?, adapterWatts: Int?
+    var health: Int?, cycles: Int?
+    var thermal = ProcessInfo.ThermalState.nominal
+    var uptime: TimeInterval = 0
+}
+
+/// Reads CPU, memory, GPU, disk, network and power once a second, only while the panel is showing.
+final class SystemStats: ObservableObject {
+    @Published var snap = StatsSnapshot()
+    private var timer: Timer?
+    private var lastCPU: [UInt32]?
+    private var lastNet: [String: (UInt32, UInt32)] = [:]
+    private var lastDisk: (UInt64, UInt64)?
+    private var lastTime = Date()
+    private var slowAt = Date.distantPast
+
+    func start() {
+        guard timer == nil else { return }
+        sample()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.sample() }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.sample() }
+    }
+
+    func stop() {
+        timer?.invalidate(); timer = nil
+        lastCPU = nil; lastNet = [:]; lastDisk = nil; slowAt = .distantPast
+    }
+
+    func sample() {
+        var s = snap
+        let now = Date()
+        let dt = max(now.timeIntervalSince(lastTime), 0.05)
+        lastTime = now
+        readCPU(&s)
+        readMemory(&s)
+        s.gpu = Self.gpuUtilization()
+        readDiskIO(&s, dt)
+        readNetwork(&s, dt)
+        s.thermal = ProcessInfo.processInfo.thermalState
+        s.uptime = ProcessInfo.processInfo.systemUptime
+        if now.timeIntervalSince(slowAt) > 10 {       // these change slowly
+            slowAt = now
+            readDiskSpace(&s)
+            s.ip = Self.localIP()
+        }
+        readPower(&s)
+        snap = s
+    }
+
+    private func readCPU(_ s: inout StatsSnapshot) {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        var avg = [Double](repeating: 0, count: 3)
+        s.load = getloadavg(&avg, 3) > 0 ? avg[0] : nil
+        guard kr == KERN_SUCCESS else { s.cpu = nil; return }
+        let t = [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3]  // user, system, idle, nice
+        if let l = lastCPU {
+            let d = zip(t, l).map { Double($0 &- $1) }
+            let total = d.reduce(0, +)
+            if total > 0 {
+                s.cpuUser = (d[0] + d[3]) / total
+                s.cpuSystem = d[1] / total
+                s.cpu = (d[0] + d[1] + d[3]) / total
+            }
+        }
+        lastCPU = t
+    }
+
+    private func readMemory(_ s: inout StatsSnapshot) {
+        var vm = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &vm) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        if kr == KERN_SUCCESS {
+            // Same as Activity Monitor's "Memory Used": app memory + wired + compressed.
+            let page = UInt64(vm_kernel_page_size)
+            let inUse = UInt64(vm.internal_page_count), purgeable = UInt64(vm.purgeable_count)
+            let app = inUse > purgeable ? inUse - purgeable : 0
+            s.memUsed = (app + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)) * page
+        } else { s.memUsed = nil }
+        var level: Int32 = 0; var size = MemoryLayout<Int32>.size
+        s.pressure = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 ? level : nil
+        var swap = xsw_usage(); var swapSize = MemoryLayout<xsw_usage>.size
+        s.swapUsed = sysctlbyname("vm.swapusage", &swap, &swapSize, nil, 0) == 0 ? swap.xsu_used : nil
+    }
+
+    private static func forEachService(_ cls: String, _ body: (io_registry_entry_t) -> Void) {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(cls), &iter) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iter) }
+        var e = IOIteratorNext(iter)
+        while e != 0 { body(e); IOObjectRelease(e); e = IOIteratorNext(iter) }
+    }
+
+    private static func property(_ e: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(e, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    static func gpuUtilization() -> Double? {
+        var best: Int?
+        forEachService("IOAccelerator") { e in
+            if let stats = property(e, "PerformanceStatistics") as? [String: Any],
+               let u = stats["Device Utilization %"] as? Int { best = max(best ?? 0, u) }
+        }
+        return best.map { Double($0) / 100 }
+    }
+
+    private func readDiskIO(_ s: inout StatsSnapshot, _ dt: Double) {
+        var r: UInt64 = 0, w: UInt64 = 0, found = false
+        Self.forEachService("IOBlockStorageDriver") { e in
+            guard let st = Self.property(e, "Statistics") as? [String: Any] else { return }
+            found = true
+            r += (st["Bytes (Read)"] as? UInt64) ?? UInt64((st["Bytes (Read)"] as? Int) ?? 0)
+            w += (st["Bytes (Write)"] as? UInt64) ?? UInt64((st["Bytes (Write)"] as? Int) ?? 0)
+        }
+        guard found else { s.diskRead = nil; s.diskWrite = nil; return }
+        if let (lr, lw) = lastDisk, r >= lr, w >= lw {
+            s.diskRead = Double(r - lr) / dt
+            s.diskWrite = Double(w - lw) / dt
+        }
+        lastDisk = (r, w)
+    }
+
+    private func readDiskSpace(_ s: inout StatsSnapshot) {
+        let v = try? URL(fileURLWithPath: "/").resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+        s.diskFree = v?.volumeAvailableCapacityForImportantUsage
+        s.diskTotal = v?.volumeTotalCapacity.map(Int64.init)
+    }
+
+    private func readNetwork(_ s: inout StatsSnapshot, _ dt: Double) {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { s.netIn = nil; s.netOut = nil; return }
+        defer { freeifaddrs(ifap) }
+        var now: [String: (UInt32, UInt32)] = [:]
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let a = p {
+            let name = String(cString: a.pointee.ifa_name)
+            if name.hasPrefix("en"), a.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_LINK),
+               (a.pointee.ifa_flags & UInt32(IFF_UP)) != 0, let data = a.pointee.ifa_data {
+                let d = data.assumingMemoryBound(to: if_data.self).pointee
+                now[name] = (d.ifi_ibytes, d.ifi_obytes)
+            }
+            p = a.pointee.ifa_next
+        }
+        if !lastNet.isEmpty {
+            var i = 0.0, o = 0.0
+            for (k, v) in now { if let l = lastNet[k] { i += Double(v.0 &- l.0); o += Double(v.1 &- l.1) } }
+            s.netIn = i / dt; s.netOut = o / dt
+        }
+        lastNet = now
+    }
+
+    static func localIP() -> String? {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return nil }
+        defer { freeifaddrs(ifap) }
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let a = p {
+            if String(cString: a.pointee.ifa_name).hasPrefix("en"), let addr = a.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254") { return ip }
+                }
+            }
+            p = a.pointee.ifa_next
+        }
+        return nil
+    }
+
+    private func readPower(_ s: inout StatsSnapshot) {
+        let e = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("AppleSmartBattery"))
+        guard e != 0 else { s.battery = nil; return }
+        defer { IOObjectRelease(e) }
+        var props: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(e, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let d = props?.takeRetainedValue() as? [String: Any] else { s.battery = nil; return }
+        s.battery = d["CurrentCapacity"] as? Int
+        s.onAC = d["ExternalConnected"] as? Bool ?? false
+        s.charging = d["IsCharging"] as? Bool ?? false
+        if let t = d["TimeRemaining"] as? Int, t > 0, t < 65535 { s.minutesLeft = t } else { s.minutesLeft = nil }
+        s.cycles = d["CycleCount"] as? Int
+        if let b = d["BatteryData"] as? [String: Any], let full = b["FullChargeCapacity"] as? Int,
+           let design = b["DesignCapacity"] as? Int, design > 0 {
+            s.health = Int((Double(full) / Double(design) * 100).rounded())
+        } else { s.health = nil }
+        // Whole system power draw, in milliwatts.
+        if let t = d["PowerTelemetryData"] as? [String: Any], let mw = t["SystemLoad"] as? Int, mw > 0 {
+            s.watts = Double(mw) / 1000
+        } else { s.watts = nil }
+        s.adapterWatts = (d["AdapterDetails"] as? [String: Any])?["Watts"] as? Int
+    }
+}
+
+enum Fmt {
+    static func pct(_ v: Double?) -> String { v.map { "\(Int(($0 * 100).rounded()))%" } ?? "unavailable" }
+    static func bytes(_ v: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(v), countStyle: .memory) }
+    static func disk(_ v: Int64) -> String { ByteCountFormatter.string(fromByteCount: v, countStyle: .file) }
+    static func rate(_ v: Double?) -> String {
+        guard let v else { return "measuring" }
+        return ByteCountFormatter.string(fromByteCount: Int64(v), countStyle: .file) + "/s"
+    }
+    static func uptime(_ t: TimeInterval) -> String {
+        let m = Int(t) / 60, h = m / 60, d = h / 24
+        return d > 0 ? "\(d)d \(h % 24)h" : h > 0 ? "\(h)h \(m % 60)m" : "\(m)m"
+    }
+    static func level(_ f: Double) -> Color { f < 0.6 ? Palette.green : f < 0.85 ? .orange : .red }
+}
+
+struct StatRow: View {
+    let icon: String
+    let title: String
+    let value: String
+    var detail: String? = nil
+    var fraction: Double? = nil
+    var tint: Color? = nil
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.white.opacity(0.7))
+                .frame(width: 18)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(title).font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.85))
+                    Spacer(minLength: 6)
+                    Text(value).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(tint ?? .white)
+                        .lineLimit(1)
+                }
+                if let f = fraction {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.1))
+                            Capsule().fill(tint ?? Fmt.level(f))
+                                .frame(width: max(3, g.size.width * min(max(f, 0), 1)))
+                        }
+                    }
+                    .frame(height: 4)
+                    .animation(.easeOut(duration: 0.4), value: f)
+                }
+                if let detail {
+                    Text(detail).font(.system(size: 10).monospacedDigit())
+                        .foregroundColor(.white.opacity(0.5))
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+struct StatsPanel: View {
+    @ObservedObject var stats: SystemStats
+    @ObservedObject var state: NotchState
+
+    var body: some View {
+        let s = stats.snap
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("System").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                Text("up \(Fmt.uptime(s.uptime))").font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer()
+                Image(systemName: "arrow.up.right.square").foregroundColor(.white.opacity(0.5))
+                    .help("Open Stats")
+            }
+            .frame(height: 22)
+
+            StatRow(icon: "cpu", title: "CPU", value: s.cpu == nil ? "measuring" : Fmt.pct(s.cpu),
+                    detail: "user \(Fmt.pct(s.cpuUser)) · system \(Fmt.pct(s.cpuSystem)) · load "
+                        + (s.load.map { String(format: "%.2f", $0) } ?? "unavailable"),
+                    fraction: s.cpu)
+            memoryRow(s)
+            StatRow(icon: "square.stack.3d.up", title: "GPU", value: Fmt.pct(s.gpu), fraction: s.gpu)
+            diskRow(s)
+            StatRow(icon: "network", title: "Network",
+                    value: s.netIn == nil ? "measuring" : "↓ \(Fmt.rate(s.netIn))  ↑ \(Fmt.rate(s.netOut))",
+                    detail: "IP \(s.ip ?? "unavailable")")
+            powerRow(s)
+            heatRow(s)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    func memoryRow(_ s: StatsSnapshot) -> some View {
+        let total = s.memTotal
+        let frac = s.memUsed.map { Double($0) / Double(total) }
+        let pressure: (String, Color?) = switch s.pressure {
+            case 1: ("normal", nil)
+            case 2: ("warning", .orange)
+            case 4: ("critical", .red)
+            default: ("unavailable", nil)
+        }
+        return StatRow(icon: "memorychip", title: "Memory",
+                       value: s.memUsed.map { "\(Fmt.bytes($0)) of \(Fmt.bytes(total))" } ?? "unavailable",
+                       detail: "pressure \(pressure.0) · swap \(s.swapUsed.map(Fmt.bytes) ?? "unavailable")",
+                       fraction: frac, tint: pressure.1)
+    }
+
+    func diskRow(_ s: StatsSnapshot) -> some View {
+        let frac: Double? = {
+            guard let f = s.diskFree, let t = s.diskTotal, t > 0 else { return nil }
+            return 1 - Double(f) / Double(t)
+        }()
+        return StatRow(icon: "internaldrive", title: "Storage",
+                       value: s.diskFree.map { "\(Fmt.disk($0)) free" } ?? "unavailable",
+                       detail: "read \(Fmt.rate(s.diskRead)) · write \(Fmt.rate(s.diskWrite))",
+                       fraction: frac)
+    }
+
+    func powerRow(_ s: StatsSnapshot) -> some View {
+        guard let b = s.battery else {
+            return StatRow(icon: "bolt", title: "Power", value: "unavailable")
+        }
+        let source = s.charging ? "charging" : s.onAC ? "plugged in" : "on battery"
+        var parts: [String] = []
+        if let w = s.watts { parts.append(String(format: "%.1f W", w)) }
+        if s.onAC, let a = s.adapterWatts { parts.append("\(a) W charger") }
+        if let m = s.minutesLeft { parts.append(String(format: "%d:%02d %@", m / 60, m % 60, s.charging ? "to full" : "left")) }
+        parts.append("health \(s.health.map { "\($0)%" } ?? "unavailable")")
+        if let c = s.cycles { parts.append("\(c) cycles") }
+        let icon = s.charging ? "battery.100.bolt" : b > 60 ? "battery.75" : b > 30 ? "battery.50" : "battery.25"
+        return StatRow(icon: icon, title: "Battery", value: "\(b)% · \(source)",
+                       detail: parts.joined(separator: " · "),
+                       fraction: Double(b) / 100,
+                       tint: b <= 20 && !s.onAC ? .red : Palette.green)
+    }
+
+    func heatRow(_ s: StatsSnapshot) -> some View {
+        let (word, tint): (String, Color) = switch s.thermal {
+            case .nominal: ("Normal", Palette.green)
+            case .fair: ("Warm", Palette.gold)
+            case .serious: ("Hot, slowing down", .orange)
+            case .critical: ("Too hot", .red)
+            @unknown default: ("unavailable", .white)
+        }
+        return StatRow(icon: "thermometer.medium", title: "Heat", value: word, tint: tint)
+    }
+}
+
+/// The stats panel, beside the single panel or beside the right split panel.
+struct StatsSide: View {
+    let split: Bool
+    let notch: CGSize
+    @ObservedObject var stats: SystemStats
+    @ObservedObject var state: NotchState
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        StatsPanel(stats: stats, state: state)
+            .frame(width: Layout.statsWidth, height: Layout.statsHeight, alignment: .top)
+            .background(shape.fill(Color.black))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .clipShape(shape)
+            .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+            .contentShape(shape)
+            .onTapGesture { SystemStats.openStatsApp(); state.onAction?() }
+            .onAppear { stats.start() }
+            .onDisappear { stats.stop() }
+            .offset(x: Layout.statsX(split: split), y: Layout.statsTop(notch))
+    }
+}
+
+extension SystemStats {
+    static func openStatsApp() {
+        let ws = NSWorkspace.shared
+        if let url = ws.urlForApplication(withBundleIdentifier: "eu.exelban.Stats")
+            ?? ws.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") {
+            ws.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+}
+
 // MARK: - Window
 
 final class Previewer: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
@@ -1136,6 +1555,8 @@ final class NotchPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = DownloadsModel()
     let state = NotchState()
+    let stats = SystemStats()
+    var statsRect: NSRect = .zero     // stats panel beside the single view, in screen coordinates
     var panel: NotchPanel!
     var timer: Timer?
     var notchRect: NSRect = .zero
@@ -1229,8 +1650,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let splitHeight = Layout.splitBottom(notch)
         let trashRoom = Layout.trashGap + Layout.trashSize
         let below = max(trashRoom, Layout.trashGap + 6 + Layout.dropCard.height)
-        let winSize = CGSize(width: max(expanded.width, splitWidth) + 60,
-                             height: max(expanded.height, splitHeight) + below + 50)
+        // Fit the stats panel beside the right split panel, keeping 12 pt from the screen edge.
+        let roomRight = screen.frame.width / 2 - 12 - (Layout.panelGap / 2 + Layout.panelWidth + Layout.panelGap)
+        Layout.statsWidth = min(300, max(240, roomRight))
+        let statsRight = Layout.statsX(split: true) + Layout.statsWidth / 2
+        let winSize = CGSize(width: min(screen.frame.width, max(max(expanded.width, splitWidth) + 60, statsRight * 2 + 24)),
+                             height: max(expanded.height, splitHeight, Layout.statsTop(notch) + Layout.statsHeight) + below + 50)
         let frame = NSRect(x: screen.frame.midX - winSize.width / 2,
                            y: screen.frame.maxY - winSize.height,
                            width: winSize.width, height: winSize.height)
@@ -1245,6 +1670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         expandedRect = NSRect(x: screen.frame.midX - expanded.width / 2,
                               y: screen.frame.maxY - expanded.height - trashRoom,
                               width: expanded.width, height: expanded.height + trashRoom).insetBy(dx: -12, dy: -12)
+        statsRect = NSRect(x: screen.frame.midX + Layout.statsX(split: false) - Layout.statsWidth / 2,
+                           y: screen.frame.maxY - Layout.statsTop(notch) - Layout.statsHeight,
+                           width: Layout.statsWidth, height: Layout.statsHeight).insetBy(dx: -12, dy: -12)
 
         let p = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
@@ -1255,7 +1683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.hasShadow = false
         p.isMovable = false
         p.ignoresMouseEvents = true
-        p.contentView = NSHostingView(rootView: NotchView(model: model, state: state, notch: notch))
+        p.contentView = NSHostingView(rootView: NotchView(model: model, state: state, stats: stats, notch: notch))
         p.setFrame(frame, display: true)
         p.orderFrontRegardless()
         panel = p
@@ -1313,7 +1741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // Stay open while the pointer is over the panel or a button is held (e.g. dragging a file out).
-        if expandedRect.contains(mouse) || NSEvent.pressedMouseButtons != 0 {
+        // The stats panel and the gap between it and the files count as "over the panel" too.
+        let over = expandedRect.contains(mouse)
+            || (state.showStats && statsRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
+        if over || NSEvent.pressedMouseButtons != 0 {
             outsideSince = nil
         } else if let since = outsideSince {
             if Date().timeIntervalSince(since) > 0.25 { setExpanded(false) }
