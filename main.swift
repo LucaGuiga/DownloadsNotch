@@ -1,0 +1,1501 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import Quartz
+
+// MARK: - Log (~/Library/Logs/DownloadsNotch.log)
+
+func log(_ msg: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DownloadsNotch.log")
+    let line = "\(Date()) \(msg)\n"
+    if let h = try? FileHandle(forWritingTo: url) {
+        h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.closeFile()
+    } else {
+        try? line.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - Model
+
+struct DownloadItem: Identifiable, Equatable {
+    let url: URL
+    let displayName: String
+    let kind: String
+    let size: Int64?
+    let date: Date          // latest of: added to Downloads, last opened
+    let isFolder: Bool
+    let isPartial: Bool
+    let opened: Date?       // last opened, if ever
+    let lastTouch: Date     // latest of: added, opened, previewed or opened from the notch
+    var id: URL { url }
+}
+
+final class DownloadsModel: ObservableObject {
+    @Published var items: [DownloadItem] = []
+    var willChange: ((_ old: [DownloadItem], _ new: [DownloadItem]) -> Void)?
+    var onTrashed: (() -> Void)?
+    @Published var progress: [String: Double] = [:]   // download progress by file name, 0...1
+    private var progressToken: Any?
+    private var touched: [String: Date] = (UserDefaults.standard.dictionary(forKey: "touched") as? [String: Date]) ?? [:]
+
+    /// Remember that the file was opened, previewed or revealed from the notch (clears the stale fade).
+    func markTouched(_ url: URL) {
+        touched[url.path] = Date()
+        let live = Set(items.map(\.url.path))
+        touched = touched.filter { live.contains($0.key) }
+        UserDefaults.standard.set(touched, forKey: "touched")
+        reload()
+    }
+    private var loadedOnce = false
+    let folder: URL = ProcessInfo.processInfo.environment["DN_FOLDER"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+
+    private var source: DispatchSourceFileSystemObject?
+    private var pending: DispatchWorkItem?
+    private var progressTimer: Timer?
+    private var iconCache: [URL: NSImage] = [:]
+
+    static let partialExts: Set<String> = ["crdownload", "download", "part", "partial", "opdownload", "tmp"]
+
+    init() {
+        reload()
+        watch()
+        watchProgress()
+    }
+
+    /// Browsers (Chrome, Arc, Safari) publish download progress for files in Downloads; listen for it.
+    private func watchProgress() {
+        progressToken = Progress.addSubscriber(forFileURL: folder) { [weak self] p in
+            // Progress from another app carries its file in userInfo (fileURL is nil on the received copy).
+            guard let url = p.fileURL ?? (p.userInfo[.fileURLKey] as? URL) else { return nil }
+            let key = Self.baseName(url)
+            let obs = p.observe(\.fractionCompleted, options: [.initial, .new]) { p, _ in
+                let f = p.fractionCompleted
+                DispatchQueue.main.async { self?.progress[key] = f }
+            }
+            return {
+                obs.invalidate()
+                DispatchQueue.main.async { self?.progress[key] = nil }
+            }
+        }
+    }
+
+    static func baseName(_ url: URL) -> String {
+        partialExts.contains(url.pathExtension.lowercased()) ? url.deletingPathExtension().lastPathComponent
+                                                               : url.lastPathComponent
+    }
+
+    private func watch() {
+        let fd = Darwin.open(folder.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend, .attrib], queue: .main)
+        src.setEventHandler { [weak self] in self?.scheduleReload() }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        source = src
+    }
+
+    private func scheduleReload() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.reload() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// When the file was last opened, from Spotlight (the same date Finder shows as "Last opened").
+    static func lastOpened(_ url: URL) -> Date? {
+        guard let md = MDItemCreate(nil, url.path as CFString) else { return nil }
+        return MDItemCopyAttribute(md, kMDItemLastUsedDate) as? Date
+    }
+
+    func reload() {
+        let keys: [URLResourceKey] = [.fileSizeKey, .totalFileSizeKey, .addedToDirectoryDateKey,
+                                      .contentModificationDateKey, .isDirectoryKey, .isPackageKey]
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+
+        let newItems: [DownloadItem] = urls.map { url in
+            let v = try? url.resourceValues(forKeys: Set(keys))
+            let ext = url.pathExtension.lowercased()
+            let partial = Self.partialExts.contains(ext)
+            let isFolder = (v?.isDirectory ?? false) && !(v?.isPackage ?? false) && !partial
+            let name = partial ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
+            let size: Int64? = isFolder ? nil : (v?.totalFileSize ?? v?.fileSize).map(Int64.init)
+            let added = v?.addedToDirectoryDate ?? v?.contentModificationDate ?? .distantPast
+            let opened = partial ? nil : Self.lastOpened(url)
+            let date = max(added, opened ?? .distantPast)
+            let realExt = partial ? url.deletingPathExtension().pathExtension : url.pathExtension
+            let kind = partial ? "Downloading" : isFolder ? "Folder" : realExt.isEmpty ? "File" : realExt.uppercased()
+            let touch = max(date, touched[url.path] ?? .distantPast)
+            return DownloadItem(url: url, displayName: name, kind: kind, size: size, date: date,
+                                isFolder: isFolder, isPartial: partial, opened: opened, lastTouch: touch)
+        }
+        .sorted { $0.date > $1.date }
+
+        // Animate changes so remaining tiles glide into place when one is removed or added.
+        // A newly arrived file gets a bouncier spring so it drops in.
+        let oldIDs = Set(items.map(\.id))
+        let arrived = loadedOnce && newItems.contains { !$0.isPartial && !oldIDs.contains($0.id) }
+        if newItems != items {
+            willChange?(items, newItems)
+            withAnimation(arrived ? .spring(response: 0.5, dampingFraction: 0.6)
+                                  : .spring(response: 0.42, dampingFraction: 0.82)) { items = newItems }
+        }
+        loadedOnce = true
+
+        // While something is still downloading, refresh every second so sizes update.
+        let downloading = newItems.contains { $0.isPartial }
+        if downloading && progressTimer == nil {
+            progressTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reload() }
+        } else if !downloading {
+            progressTimer?.invalidate()
+            progressTimer = nil
+        }
+    }
+
+    func icon(for url: URL) -> NSImage {
+        if let cached = iconCache[url] { return cached }
+        let img = NSWorkspace.shared.icon(forFile: url.path)
+        iconCache[url] = img
+        return img
+    }
+
+    func open(_ item: DownloadItem) { NSWorkspace.shared.open(item.url); markTouched(item.url) }
+    func reveal(_ item: DownloadItem) { NSWorkspace.shared.activateFileViewerSelecting([item.url]); markTouched(item.url) }
+    func openFolder() { NSWorkspace.shared.open(folder) }
+    func trash(_ item: DownloadItem) {
+        NSWorkspace.shared.recycle([item.url]) { [weak self] _, err in
+            if err == nil { self?.onTrashed?() }
+            self?.reload()
+        }
+    }
+
+    static let installerExts: Set<String> = ["dmg", "pkg", "mpkg"]
+    /// Installers (.dmg, .pkg) that have been opened at least once.
+    var openedInstallers: [DownloadItem] {
+        items.filter { Self.installerExts.contains($0.url.pathExtension.lowercased()) && $0.opened != nil && !$0.isPartial }
+    }
+    func tidyInstallers() {
+        let urls = openedInstallers.map(\.url)
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.recycle(urls) { [weak self] done, err in
+            log("tidy: trashed \(done.count) installer(s)" + (err.map { ", error \($0)" } ?? ""))
+            if !done.isEmpty { self?.onTrashed?() }
+            self?.reload()
+        }
+    }
+
+    func isInFolder(_ url: URL) -> Bool {
+        let file = (url as NSURL).filePathURL ?? url
+        return file.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            == folder.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Copy a file dropped on the notch into Downloads. The original stays where it was.
+    func importFile(_ url: URL) {
+        let src = (url as NSURL).filePathURL ?? url
+        guard !isInFolder(src) else { return }
+        let base = src.deletingPathExtension().lastPathComponent, ext = src.pathExtension
+        var dest = folder.appendingPathComponent(src.lastPathComponent)
+        var n = 2
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = folder.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+            n += 1
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { try FileManager.default.copyItem(at: src, to: dest); log("saved \(src.path) -> \(dest.lastPathComponent)") }
+            catch { log("save failed \(src.path): \(error)") }
+        }
+    }
+    func openTrash() {
+        if let t = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first {
+            NSWorkspace.shared.open(t)
+        }
+    }
+    /// Only files sitting directly in the Downloads folder can be trashed from here.
+    func trashIfInFolder(_ url: URL) {
+        let file = (url as NSURL).filePathURL ?? url          // drags can carry a file reference URL
+        let parent = file.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+        guard parent == folder.resolvingSymlinksInPath().standardizedFileURL.path else {
+            log("trash: skipped \(file.path), not in \(folder.path)"); return
+        }
+        NSWorkspace.shared.recycle([file]) { [weak self] _, err in
+            log(err == nil ? "trash: moved \(file.lastPathComponent)" : "trash: failed \(file.path): \(err!)")
+            if err == nil { self?.onTrashed?() }
+            self?.reload()
+        }
+    }
+    func copy(_ item: DownloadItem) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([item.url as NSURL])
+    }
+}
+
+// MARK: - UI state and layout
+
+final class NotchState: ObservableObject {
+    @Published var expanded = false   // notch grows into one panel (6 or fewer files)
+    @Published var split = false      // two drop down panels (more than 6 files)
+    @Published var hoveredID: URL?
+    @Published var trashTargeted = false   // a file is being dragged over the trash
+    var draggingURL: URL?                  // the tile currently being dragged
+    var tileFrames: [URL: CGRect] = [:]    // where each tile is on screen, in the "notch" space
+    @Published var teleporting: Set<URL> = []   // left tiles hidden until the file arrives
+    @Published var rightHidden: Set<URL> = []   // right tiles hidden once the file has left
+    @Published var frozenRight: [DownloadItem]? // right panel held still while a teleport plays
+    var activeTeleports = 0
+    @Published var teleports: [Teleport] = []
+    @Published var pulse: Pulse?                // notch briefly widens: a file arrived, or all clean
+    @Published var celebrateAt: Date?           // sparkle burst in the empty panel
+    @Published var trashFx: TrashFx?            // file crumpling into the trash
+    @Published var trashBounce = false
+    @Published var saveTargeted = false         // a file from elsewhere is over the notch
+    @Published var dragHint = false             // a file is being dragged near the notch
+    @Published var soundsOn: Bool = UserDefaults.standard.object(forKey: "sounds") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(soundsOn, forKey: "sounds") }
+    }
+    var onTrashDrop: ((NSImage) -> Void)?
+    var onAction: (() -> Void)?       // a file was opened or revealed
+    var onDismiss: (() -> Void)?      // clicked empty space around the split panels
+}
+
+enum Layout {
+    static let perPanel = 6
+    static let columns = 3
+    static let tileHeight: CGFloat = 104
+    static let spacing: CGFloat = 6
+    static let gridHeight = tileHeight * 2 + spacing          // two rows of tiles
+
+    static let notchWidth: CGFloat = 540                      // single panel from the notch
+    static func notchExpanded(_ notch: CGSize) -> CGSize {
+        CGSize(width: notchWidth, height: notch.height + 4 + gridHeight + 14)
+    }
+
+    static let panelWidth: CGFloat = 420                      // each split panel
+    static let panelHeader: CGFloat = 36
+    static let panelHeight = panelHeader + gridHeight + 12
+    static let panelGap: CGFloat = 18
+    static let panelTopGap: CGFloat = 8                       // space below the menu bar
+    static func splitBottom(_ notch: CGSize) -> CGFloat { notch.height + panelTopGap + panelHeight }
+
+    static let wing: CGFloat = 40                             // notch side extensions for a pulse
+    static let dlWing: CGFloat = 48                           // notch side extensions while downloading
+    static let dlBar: CGFloat = 7                             // extra notch height for the download bar
+    static let dropCard = CGSize(width: 460, height: 132)     // drop-to-save box below the panels
+    static let trashSize: CGFloat = 46
+    static let trashGap: CGFloat = 10                         // space above the trash bubble
+}
+
+// MARK: - Views
+
+struct NotchShape: Shape {
+    var radius: CGFloat
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let rad = min(radius, r.height / 2, r.width / 2)
+        p.move(to: CGPoint(x: r.minX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - rad))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - rad, y: r.maxY), control: CGPoint(x: r.maxX, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + rad, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.minX, y: r.maxY - rad), control: CGPoint(x: r.minX, y: r.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct Teleport: Identifiable {
+    let id = UUID()
+    let url: URL
+    let icon: NSImage
+    let from: CGPoint
+    let to: CGPoint
+    var sourceOpen = false
+    var destOpen = false
+    var ghostAtDest = false
+    var ghostShown = true
+}
+
+struct Pulse: Identifiable, Equatable {
+    enum Kind { case arrival, clean }
+    let id = UUID()
+    let kind: Kind
+    let icon: NSImage?
+    let start = Date()
+    static func == (a: Pulse, b: Pulse) -> Bool { a.id == b.id }
+}
+
+struct TrashFx: Identifiable, Equatable {
+    let id = UUID()
+    let icon: NSImage
+    var phase = 0
+    static func == (a: TrashFx, b: TrashFx) -> Bool { a.id == b.id && a.phase == b.phase }
+}
+
+/// Sounds load and play on a background queue, so they never hold up an animation.
+enum Sound {
+    static let names = ["Tink", "Bottle", "Blow", "Glass"]
+    private static let queue = DispatchQueue(label: "notch.sound", qos: .userInitiated)
+    private static var cache: [String: NSSound] = [:]
+
+    /// Load every sound and start the audio system once at launch (silently).
+    static func warmUp() {
+        queue.async {
+            for n in names { cache[n] = NSSound(named: NSSound.Name(n)) }
+            if let s = cache[names[0]]?.copy() as? NSSound { s.volume = 0; s.play() }
+        }
+    }
+
+    static func play(_ name: String, _ on: Bool, volume: Float = 0.35) {
+        guard on else { return }
+        queue.async {
+            let base = cache[name] ?? NSSound(named: NSSound.Name(name))
+            cache[name] = base
+            guard let s = base?.copy() as? NSSound else { return }
+            s.volume = volume
+            s.play()
+        }
+    }
+}
+
+enum Palette {
+    static let cyan = Color(red: 0.35, green: 0.85, blue: 1)
+    static let violet = Color(red: 0.62, green: 0.4, blue: 1)
+    static let green = Color(red: 0.35, green: 0.9, blue: 0.5)
+    static let gold = Color(red: 1, green: 0.84, blue: 0.35)
+}
+
+/// A one-shot burst of sparkles flying outward from the center.
+struct SparkleBurst: View {
+    let start: Date
+    var radius: CGFloat = 46
+    var body: some View {
+        TimelineView(.animation) { ctx in
+            let t = min(1, ctx.date.timeIntervalSince(start) / 0.9)
+            let e = 1 - pow(1 - t, 3)
+            ZStack {
+                ForEach(0..<12, id: \.self) { i in
+                    let a = Double(i) / 12 * 2 * .pi + (i.isMultiple(of: 2) ? 0 : 0.2)
+                    let r = radius * (i.isMultiple(of: 3) ? 1 : 0.75) * e
+                    Image(systemName: i.isMultiple(of: 2) ? "sparkle" : "circle.fill")
+                        .font(.system(size: i.isMultiple(of: 2) ? 10 : 4))
+                        .foregroundColor([Palette.gold, Palette.cyan, Palette.green][i % 3])
+                        .offset(x: cos(a) * r, y: sin(a) * r)
+                        .scaleEffect(1 - t * 0.5)
+                        .opacity(1 - t)
+                }
+            }
+        }
+        .frame(width: radius * 2 + 20, height: radius * 2 + 20)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Ring around a downloading file's icon: fills with progress, or spins if progress is unknown.
+struct ProgressRing: View {
+    let fraction: Double?
+    var body: some View {
+        ZStack {
+            Circle().stroke(Color.white.opacity(0.12), lineWidth: 3)
+            if let f = fraction {
+                Circle().trim(from: 0, to: max(0.02, f))
+                    .stroke(AngularGradient(colors: [Palette.cyan, Palette.violet, Palette.cyan], center: .center),
+                            style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.4), value: f)
+            } else {
+                TimelineView(.animation) { ctx in
+                    Circle().trim(from: 0, to: 0.28)
+                        .stroke(Palette.cyan, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360))
+                }
+            }
+        }
+        .frame(width: 58, height: 58)
+        .shadow(color: Palette.cyan.opacity(0.6), radius: 4)
+    }
+}
+
+/// The notch briefly grows wings: the new file's icon and a download arrow, or sparkles and a check.
+struct PulseWings: View {
+    let pulse: Pulse
+    let height: CGFloat
+    var body: some View {
+        HStack(spacing: 0) {
+            Group {
+                if pulse.kind == .arrival, let icon = pulse.icon {
+                    Image(nsImage: icon).resizable().frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: "sparkles").font(.system(size: 14, weight: .semibold)).foregroundColor(Palette.gold)
+                }
+            }
+            .frame(width: Layout.wing)
+            Spacer(minLength: 0)
+            Group {
+                if pulse.kind == .arrival {
+                    Image(systemName: "arrow.down.circle.fill").font(.system(size: 15)).foregroundColor(Palette.cyan)
+                } else {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundColor(Palette.green)
+                }
+            }
+            .frame(width: Layout.wing)
+        }
+        .frame(height: height)
+        .padding(.horizontal, 2)
+    }
+}
+
+/// While downloading: the file's icon and percent on the notch, with a progress bar under it.
+struct DownloadWings: View {
+    let items: [DownloadItem]
+    let fraction: Double?
+    let icon: NSImage
+    let height: CGFloat
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(nsImage: icon).resizable().frame(width: 20, height: 20)
+                    if items.count > 1 {
+                        Text("\(items.count)")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 3)
+                            .background(Capsule().fill(Palette.cyan))
+                            .offset(x: 5, y: 3)
+                    }
+                }
+                .frame(width: Layout.dlWing)
+                Spacer(minLength: 0)
+                Group {
+                    if let f = fraction {
+                        Text("\(Int(f * 100))%")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundColor(Palette.cyan)
+                    } else {
+                        ProgressRing(fraction: nil).scaleEffect(0.26).frame(width: 16, height: 16)
+                    }
+                }
+                .frame(width: Layout.dlWing)
+            }
+            .frame(height: height)
+            DownloadBar(fraction: fraction)
+                .frame(height: 3)
+                .padding(.horizontal, 16)
+                .padding(.top, 2)
+        }
+        .padding(.horizontal, 2)
+    }
+}
+
+struct DownloadBar: View {
+    let fraction: Double?
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.15))
+                if let f = fraction {
+                    Capsule()
+                        .fill(LinearGradient(colors: [Palette.cyan, Palette.violet], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(4, g.size.width * f))
+                        .animation(.easeOut(duration: 0.4), value: f)
+                } else {
+                    // Unknown progress: a glowing segment sweeps across.
+                    TimelineView(.animation) { ctx in
+                        let t = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
+                        Capsule().fill(Palette.cyan)
+                            .frame(width: g.size.width * 0.28)
+                            .offset(x: (g.size.width * 1.28) * t - g.size.width * 0.28)
+                    }
+                    .frame(width: g.size.width, alignment: .leading)   // clip to the whole bar, not the segment
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .shadow(color: Palette.cyan.opacity(0.6), radius: 3)
+    }
+}
+
+/// Shown while a file is dragged near the top: a big target well below the screen edge,
+/// so the drop happens before the pointer reaches the top (which would open Mission Control).
+struct DropHereOverlay: View {
+    let active: Bool
+    var body: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(Color.black)
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Palette.cyan.opacity(active ? 1 : 0.7),
+                              style: StrokeStyle(lineWidth: active ? 3 : 2, dash: active ? [] : [7, 6])))
+            .overlay {
+                VStack(spacing: 6) {
+                    TimelineView(.animation) { ctx in
+                        let bob = sin(ctx.date.timeIntervalSinceReferenceDate * 5) * 4
+                        Image(systemName: "arrow.down.doc.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(Palette.cyan)
+                            .offset(y: active ? 2 : bob)
+                    }
+                    Text(active ? "Let go to save to Downloads" : "Drop here to save to Downloads")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("No need to reach the top of the screen")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.55))
+                }
+            }
+            .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+            .scaleEffect(active ? 1.03 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: active)
+            .allowsHitTesting(false)
+    }
+}
+
+/// Drop files from anywhere onto the notch to copy them into Downloads.
+struct SaveDrop: DropDelegate {
+    let model: DownloadsModel
+    let state: NotchState
+    func validateDrop(info: DropInfo) -> Bool {
+        state.draggingURL == nil && info.hasItemsConforming(to: [.fileURL])
+    }
+    func dropEntered(info: DropInfo) { state.saveTargeted = true }
+    func dropExited(info: DropInfo) { state.saveTargeted = false }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+    func performDrop(info: DropInfo) -> Bool {
+        state.saveTargeted = false
+        for p in info.itemProviders(for: [.fileURL]) {
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                var url: URL?
+                if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+                else if let u = item as? URL { url = u }
+                if let url { DispatchQueue.main.async { model.importFile(url) } }
+            }
+        }
+        return true
+    }
+}
+
+struct TileFramesKey: PreferenceKey {
+    static var defaultValue: [URL: CGRect] = [:]
+    static func reduce(value: inout [URL: CGRect], nextValue: () -> [URL: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// A spinning glowing ring the file disappears into, or comes out of.
+struct PortalView: View {
+    let open: Bool
+    var colors: [Color] = [Color(red: 0.35, green: 0.85, blue: 1), Color(red: 0.62, green: 0.4, blue: 1),
+                           Color(red: 1, green: 0.45, blue: 0.85)]
+    var size: CGFloat = 68
+
+    var body: some View {
+        TimelineView(.animation) { ctx in
+            let spin = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360
+            ZStack {
+                Circle().fill(RadialGradient(colors: [colors[0].opacity(0.55), colors[1].opacity(0.25), .clear],
+                                             center: .center, startRadius: 0, endRadius: size / 2))
+                Circle().strokeBorder(AngularGradient(colors: [colors[0], colors[1], colors[2], colors[0]],
+                                                      center: .center), lineWidth: 3)
+                    .rotationEffect(.degrees(spin))
+                Circle().strokeBorder(AngularGradient(colors: [.white.opacity(0.9), .clear, .white.opacity(0.6), .clear],
+                                                      center: .center), lineWidth: 1.2)
+                    .padding(9)
+                    .rotationEffect(.degrees(-spin * 1.6))
+            }
+        }
+        .frame(width: size, height: size)
+        .shadow(color: colors[0].opacity(0.8), radius: 12)
+        .scaleEffect(open ? 1 : 0.01)
+        .opacity(open ? 1 : 0)
+    }
+}
+
+struct TeleportLayer: View {
+    @ObservedObject var state: NotchState
+    var body: some View {
+        ZStack {
+            ForEach(state.teleports) { t in
+                PortalView(open: t.sourceOpen).position(t.from)
+                PortalView(open: t.destOpen).position(t.to)
+                Image(nsImage: t.icon)
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                    .brightness(t.ghostShown ? 0 : 0.5)
+                    .scaleEffect(t.ghostShown ? 1 : 0.05)
+                    .rotationEffect(.degrees(t.ghostShown ? 0 : (t.ghostAtDest ? -240 : 240)))
+                    .opacity(t.ghostShown ? 1 : 0)
+                    .position(t.ghostAtDest ? t.to : t.from)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+}
+
+struct TileView: View {
+    let item: DownloadItem
+    var hidden = false
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    var hovering: Bool { state.hoveredID == item.id }
+
+    static let sizeFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter(); f.countStyle = .file; return f
+    }()
+
+    var ageDays: Int { Int(Date().timeIntervalSince(item.lastTouch) / 86400) }
+    static let staleDays = Int(ProcessInfo.processInfo.environment["DN_STALE_DAYS"] ?? "") ?? 7
+    var stale: Bool { !item.isPartial && ageDays >= Self.staleDays }   // untouched for a week
+    var fraction: Double? { item.isPartial ? model.progress[item.displayName] : nil }
+
+    var subtitle: String {
+        var parts = [item.kind]
+        if let f = fraction { parts[0] = "\(Int(f * 100))%" }
+        if let s = item.size { parts.append(Self.sizeFormatter.string(fromByteCount: s)) }
+        if stale { parts.append("\(ageDays)d old") }
+        return parts.joined(separator: " · ")
+    }
+
+    func open() {
+        guard !item.isPartial else { return }
+        model.open(item)
+        state.onAction?()
+    }
+
+    func reveal() {
+        model.reveal(item)
+        state.onAction?()
+    }
+
+    var body: some View {
+        VStack(spacing: 1) {
+            ZStack {
+                Image(nsImage: model.icon(for: item.url))
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                    .opacity(item.isPartial ? 0.5 : 1)
+                if item.isPartial { ProgressRing(fraction: fraction) }
+            }
+            .frame(width: 48, height: 48)
+            VStack(spacing: 2) {
+                Text(item.displayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.5))
+                    .lineLimit(1)
+            }
+        }
+        .saturation(stale ? 0 : 1)
+        .opacity(stale ? 0.5 : 1)
+        .animation(.easeOut(duration: 0.3), value: stale)
+        .padding(.horizontal, 8)
+        .padding(.top, 9)
+        .frame(maxWidth: .infinity)
+        .frame(height: Layout.tileHeight, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.white.opacity(hovering ? 0.1 : 0)))
+        .overlay(alignment: .topTrailing) {
+            if hovering && !item.isPartial {
+                Button(action: reveal) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+                .help("Show in Finder  (Space to preview)")
+                .padding(7)
+            }
+        }
+        .background(GeometryReader { g in
+            Color.clear.preference(key: TileFramesKey.self, value: [item.id: g.frame(in: .named("notch"))])
+        })
+        .opacity(hidden ? 0 : 1)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { state.hoveredID = item.id } else if state.hoveredID == item.id { state.hoveredID = nil }
+        }
+        .onTapGesture(perform: open)
+        .onDrag {
+            state.draggingURL = item.url
+            return NSItemProvider(object: item.url as NSURL)
+        }
+        .contextMenu {
+            Button("Open", action: open).disabled(item.isPartial)
+            Button("Show in Finder", action: reveal)
+            Button("Copy") { model.copy(item) }
+            Divider()
+            Button("Move to Trash") { model.trash(item) }
+        }
+    }
+}
+
+struct TileGrid: View {
+    let items: [DownloadItem]
+    var hidden: Set<URL> = []
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Layout.spacing), count: Layout.columns),
+                  spacing: Layout.spacing) {
+            ForEach(items) {
+                TileView(item: $0, hidden: hidden.contains($0.id), model: model, state: state)
+                    .transition(.asymmetric(
+                        insertion: .offset(y: -34).combined(with: .scale(scale: 0.7)).combined(with: .opacity),
+                        removal: .scale(scale: 0.6).combined(with: .opacity)))
+            }
+        }
+    }
+}
+
+struct HeaderButtons: View {
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    var body: some View {
+        let installers = model.openedInstallers.count
+        HStack(spacing: 12) {
+            Button { model.openFolder() } label: {
+                Image(systemName: "folder").foregroundColor(.white.opacity(0.8))
+            }
+            .buttonStyle(.plain)
+            .help("Open Downloads in Finder")
+            Menu {
+                Button("Refresh") { model.reload() }
+                Button(installers == 0 ? "No used installers to clean up"
+                       : "Clean up \(installers) used installer\(installers == 1 ? "" : "s") (.dmg, .pkg)") {
+                    model.tidyInstallers()
+                }
+                .disabled(installers == 0)
+                Toggle("Sounds", isOn: $state.soundsOn)
+                Divider()
+                Button("Quit Downloads Notch") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis").foregroundColor(.white.opacity(0.8))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+    }
+}
+
+struct SplitPanel: View {
+    let title: String
+    let count: Int
+    let items: [DownloadItem]
+    let scrolls: Bool
+    let showButtons: Bool
+    let hidden: Set<URL>
+    let open: Bool
+    let notch: CGSize
+    let side: CGFloat            // -1 left, +1 right
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+
+    // Closed, each panel is one half of the notch. Open, it springs out and down into place.
+    var body: some View {
+        let w = open ? Layout.panelWidth : notch.width / 2
+        let h = open ? Layout.panelHeight : notch.height
+        let x = open ? side * (Layout.panelWidth + Layout.panelGap) / 2 : side * notch.width / 4
+        let y = open ? notch.height + Layout.panelTopGap : 0
+        let top: CGFloat = open ? 22 : 0
+        let bottom: CGFloat = open ? 22 : 10
+        let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                           bottomTrailingRadius: bottom, topTrailingRadius: top,
+                                           style: .continuous)
+        return content
+            .frame(width: Layout.panelWidth, height: Layout.panelHeight, alignment: .top)
+            .opacity(open ? 1 : 0)
+            .blur(radius: open ? 0 : 6)
+            .scaleEffect(open ? 1 : 0.94, anchor: .top)
+            .animation(open ? .easeOut(duration: 0.24).delay(0.12) : .easeIn(duration: 0.1), value: open)
+            .frame(width: w, height: h, alignment: .top)
+            .background(shape.fill(Color.black))
+            .overlay(shape.strokeBorder(state.saveTargeted && open ? Palette.cyan : Color.white.opacity(open ? 0.08 : 0),
+                                        lineWidth: state.saveTargeted && open ? 2 : 1))
+            .clipShape(shape)
+            .shadow(color: .black.opacity(open ? 0.45 : 0), radius: 16, y: 8)
+            .contentShape(shape)
+            .onTapGesture {}   // clicks on the panel itself do not dismiss
+            .onDrop(of: [.fileURL], delegate: SaveDrop(model: model, state: state))
+            .offset(x: x, y: y)
+            .allowsHitTesting(open)
+    }
+
+    var content: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer()
+                if showButtons { HeaderButtons(model: model, state: state) }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: Layout.panelHeader)
+
+            Group {
+                if scrolls {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        TileGrid(items: items, hidden: hidden, model: model, state: state)
+                    }
+                } else {
+                    TileGrid(items: items, hidden: hidden, model: model, state: state)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+            }
+            .frame(height: Layout.gridHeight)
+            .padding(.horizontal, 10)
+        }
+    }
+}
+
+struct TrashBubble: View {
+    let open: Bool
+    let y: CGFloat
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    var targeted: Bool { state.trashTargeted }
+
+    var body: some View {
+        let d = Layout.trashSize
+        let portal = targeted || state.trashFx != nil
+        Image(systemName: portal ? "trash.fill" : "trash")
+            .font(.system(size: 16, weight: .medium))
+            .foregroundColor(portal ? .white.opacity(0.95) : .white.opacity(0.8))
+            .scaleEffect(portal ? 0.85 : 1)
+            .frame(width: d, height: d)
+            .background(Circle().fill(Color.black.opacity(portal ? 0.35 : 1)))
+            .overlay(Circle().strokeBorder(Color.white.opacity(portal ? 0 : 0.08), lineWidth: 1))
+            .background {
+                if portal {
+                    TrashPortal(open: true)
+                        .transition(.scale(scale: 0.2).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.55), value: portal)
+            .rotationEffect(.degrees(state.trashBounce ? -14 : 0))
+            .shadow(color: .black.opacity(open ? 0.45 : 0), radius: 12, y: 6)
+            .overlay { if let fx = state.trashFx { CrumpleView(fx: fx) } }
+            .scaleEffect(open ? (targeted ? 1.08 : state.trashBounce ? 1.16 : 1) : 0.3)
+            .opacity(open ? 1 : 0)
+            .animation(.spring(response: 0.3, dampingFraction: 0.5), value: targeted)
+            .contentShape(Circle())
+            .onTapGesture { model.openTrash() }
+            .padding(18)                       // a forgiving drop area around the bubble
+            .contentShape(Rectangle())
+            .onDrop(of: [.fileURL], isTargeted: $state.trashTargeted) { providers in
+                log("drop: \(providers.count) item(s)")
+                // Read the file URL from the drag. If that fails, fall back to the tile being dragged.
+                let fallback = state.draggingURL
+                state.draggingURL = nil
+                for p in providers {
+                    p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, err in
+                        var url: URL?
+                        if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+                        else if let u = item as? URL { url = u }
+                        else if let s = item as? String { url = URL(string: s) }
+                        DispatchQueue.main.async {
+                            if let url = url ?? fallback {
+                                if model.isInFolder(url) { state.onTrashDrop?(model.icon(for: url)) }
+                                model.trashIfInFolder(url)
+                            }
+                            else { log("drop: could not read file (\(String(describing: err)))") }
+                        }
+                    }
+                }
+                return true
+            }
+            .help("Drag a file here to move it to the Trash")
+            // Real layout position (not .offset), so the drop area is where the bubble is drawn.
+            .padding(.top, open ? y - 18 : 0)
+            .allowsHitTesting(open)
+    }
+}
+
+/// A fiery portal that opens around the trash while a file is held over it.
+struct TrashPortal: View {
+    let open: Bool
+    static let colors = [Color(red: 1, green: 0.55, blue: 0.2), Color(red: 1, green: 0.22, blue: 0.25),
+                         Color(red: 1, green: 0.4, blue: 0.75)]
+    var body: some View {
+        ZStack {
+            PortalView(open: open, colors: Self.colors, size: 84)
+            // Outline of the portal: a dashed ring that turns the other way and breathes.
+            TimelineView(.animation) { ctx in
+                let t = ctx.date.timeIntervalSinceReferenceDate
+                Circle()
+                    .stroke(Self.colors[0].opacity(0.85), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [5, 7]))
+                    .frame(width: 106 + sin(t * 6) * 4, height: 106 + sin(t * 6) * 4)
+                    .rotationEffect(.degrees(-(t * 80).truncatingRemainder(dividingBy: 360)))
+            }
+            .scaleEffect(open ? 1 : 0.3)
+            .opacity(open ? 1 : 0)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// The dropped file crumples up and spirals into the trash portal.
+struct CrumpleView: View {
+    let fx: TrashFx
+    var body: some View {
+        let p = min(fx.phase, 3)
+        let sx: [CGFloat] = [0.9, 0.55, 0.3, 0.02], sy: [CGFloat] = [0.9, 0.75, 0.3, 0.02]
+        let rot: [Double] = [0, 25, 200, 420], oy: [CGFloat] = [-6, -8, -2, 0], br: [Double] = [0, -0.1, 0.2, 0.5]
+        Image(nsImage: fx.icon)
+            .resizable()
+            .frame(width: 40, height: 40)
+            .brightness(br[p])
+            .scaleEffect(x: sx[p], y: sy[p])
+            .rotationEffect(.degrees(rot[p]))
+            .offset(y: oy[p])
+            .opacity(p == 3 ? 0 : 1)
+            .allowsHitTesting(false)
+    }
+}
+
+struct NotchView: View {
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    let notch: CGSize
+
+    static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
+    static let splitOpen = Animation.spring(response: 0.55, dampingFraction: 0.62)    // loose, a little overshoot
+    static let splitClose = Animation.spring(response: 0.4, dampingFraction: 0.86)    // settles without wobble
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if state.split {
+                // Clicking empty space around the panels closes them.
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { state.onDismiss?() }
+            }
+            splitPanels      // sits behind the notch, so closed it is hidden inside it
+            if state.dragHint && (state.expanded || state.split) {
+                // Drop box below the panels, well away from the top edge of the screen.
+                ZStack {
+                    Color.black.opacity(0.001)
+                    DropHereOverlay(active: state.saveTargeted)
+                }
+                .frame(width: Layout.dropCard.width, height: Layout.dropCard.height)
+                .contentShape(Rectangle())
+                .onDrop(of: [.fileURL], delegate: SaveDrop(model: model, state: state))
+                .padding(.top, (state.split ? Layout.splitBottom(notch) : Layout.notchExpanded(notch).height) + Layout.trashGap + 6)
+                .transition(.scale(scale: 0.9, anchor: .top).combined(with: .opacity))
+            }
+            TrashBubble(open: (state.expanded || state.split) && !state.dragHint,
+                        y: (state.split ? Layout.splitBottom(notch) : Layout.notchExpanded(notch).height)
+                            + Layout.trashGap,
+                        model: model, state: state)
+            TeleportLayer(state: state)
+            if let p = state.pulse, p.kind == .clean, !state.expanded {
+                SparkleBurst(start: p.start)
+                    .padding(.top, notch.height - 66)
+            }
+            notchBody
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .coordinateSpace(name: "notch")
+        .onPreferenceChange(TileFramesKey.self) { state.tileFrames = $0 }
+        .animation(Self.spring, value: state.expanded)
+        .animation(state.split ? Self.splitOpen : Self.splitClose, value: state.split)
+        .animation(.spring(response: 0.45, dampingFraction: 0.62), value: state.pulse)
+        .animation(.easeOut(duration: 0.15), value: state.saveTargeted)
+        .animation(.spring(response: 0.35, dampingFraction: 0.75), value: state.dragHint)
+        .animation(.spring(response: 0.45, dampingFraction: 0.7), value: model.items.contains(where: \.isPartial))
+        .environment(\.colorScheme, .dark)
+    }
+
+    var notchBody: some View {
+        let pulsing = state.pulse != nil && !state.expanded
+        let downloads = model.items.filter(\.isPartial)
+        let downloading = !state.expanded && !pulsing && !downloads.isEmpty
+        let known = downloads.compactMap { model.progress[$0.displayName] }
+        let fraction: Double? = known.isEmpty ? nil : known.reduce(0, +) / Double(known.count)
+        let size = state.expanded ? Layout.notchExpanded(notch)
+                 : pulsing ? CGSize(width: notch.width + Layout.wing * 2, height: notch.height)
+                 : downloading ? CGSize(width: notch.width + Layout.dlWing * 2, height: notch.height + Layout.dlBar)
+                 : notch
+        let saving = state.saveTargeted && state.expanded
+        return VStack(spacing: 0) {
+            if state.expanded {
+                notchContent.transition(.opacity)
+            } else if let p = state.pulse {
+                PulseWings(pulse: p, height: notch.height).transition(.opacity)
+            } else if downloading, let first = downloads.first {
+                DownloadWings(items: downloads, fraction: fraction, icon: model.icon(for: first.url), height: notch.height)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
+        .background(Color.black)
+        .overlay(NotchShape(radius: 24).stroke(Palette.cyan, lineWidth: saving ? 3 : 0))
+        .overlay(alignment: .bottom) {
+
+        }
+        .clipShape(NotchShape(radius: state.expanded ? 24 : (pulsing || downloading) ? 12 : 10))
+        .shadow(color: (pulsing ? Palette.cyan : .black).opacity(state.expanded ? 0.45 : pulsing ? 0.35 : 0),
+                radius: 14, y: pulsing ? 2 : 6)
+        .onDrop(of: [.fileURL], delegate: SaveDrop(model: model, state: state))
+    }
+
+    var splitPanels: some View {
+        let recent = Array(model.items.prefix(Layout.perPanel))
+        let earlier = state.frozenRight ?? Array(model.items.dropFirst(Layout.perPanel))
+        return ZStack(alignment: .top) {
+            SplitPanel(title: "Recent", count: recent.count, items: recent, scrolls: false,
+                       showButtons: false, hidden: state.teleporting, open: state.split, notch: notch, side: -1,
+                       model: model, state: state)
+            SplitPanel(title: "Earlier", count: earlier.count, items: earlier, scrolls: true,
+                       showButtons: true, hidden: state.rightHidden, open: state.split, notch: notch, side: 1,
+                       model: model, state: state)
+        }
+    }
+
+    var notchContent: some View {
+        VStack(spacing: 4) {
+            // Header sits in the menu bar row, on either side of the camera notch.
+            HStack {
+                Text("Downloads")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                Text("\(model.items.count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer(minLength: notch.width + 16)
+                HeaderButtons(model: model, state: state)
+            }
+            .padding(.horizontal, 20)
+            .frame(height: notch.height)
+
+            if model.items.isEmpty {
+                Spacer()
+                ZStack {
+                    if let c = state.celebrateAt { SparkleBurst(start: c, radius: 60) }
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(Palette.green)
+                        Text("All clean. Downloads is empty.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
+                Spacer()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    TileGrid(items: model.items, model: model, state: state)
+                }
+                .frame(height: Layout.gridHeight)
+                .padding(.horizontal, 12)
+            }
+        }
+    }
+}
+
+// MARK: - Window
+
+final class Previewer: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    var url: URL?
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { url == nil ? 0 : 1 }
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! { url as NSURL? }
+}
+
+final class NotchPanel: NSPanel {
+    let previewer = Previewer()
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = previewer
+        panel.delegate = previewer
+    }
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
+        panel.delegate = nil
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = DownloadsModel()
+    let state = NotchState()
+    var panel: NotchPanel!
+    var timer: Timer?
+    var notchRect: NSRect = .zero
+    var expandedRect: NSRect = .zero
+    var outsideSince: Date?
+    var waitForLeave = false          // after closing, the pointer must leave the notch before it reopens
+    var clickMonitor: Any?
+    var keyMonitor: Any?
+    var previewing = false
+    var lastTrashSound = Date.distantPast
+    var dragBaseline = NSPasteboard(name: .drag).changeCount
+    var fileDragging = false
+    var dropZone: NSRect = .zero
+    func sound(_ name: String, volume: Float = 0.35) { Sound.play(name, state.soundsOn, volume: volume) }
+    func trashSound() {
+        guard Date().timeIntervalSince(lastTrashSound) > 1.5 else { return }
+        lastTrashSound = Date()
+        sound("Blow", volume: 0.6)
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        state.onAction = { [weak self] in self?.closeSplit() }
+        state.onDismiss = { [weak self] in self?.closeSplit() }
+        model.willChange = { [weak self] old, new in self?.itemsWillChange(old: old, new: new) }
+        model.onTrashed = { [weak self] in self?.trashSound() }
+        state.onTrashDrop = { [weak self] icon in self?.crumple(icon) }
+        Sound.warmUp()
+        buildPanel()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            if e.keyCode == 49, self.togglePreview() { return nil }                // Space: Quick Look
+            if e.keyCode == 53 {                                                  // Esc
+                if self.previewVisible { QLPreviewPanel.shared().orderOut(nil); return nil }
+                if self.state.split { self.closeSplit(); return nil }
+            }
+            return e
+        }
+        if let preview = ProcessInfo.processInfo.environment["DN_PREVIEW"] {
+            switch preview {
+            case "split": openSplit()
+            case "pulse": showPulse(Pulse(kind: .arrival, icon: model.items.first.map { model.icon(for: $0.url) }))
+            case "clean": showPulse(Pulse(kind: .clean, icon: nil))
+            case "quicklook":
+                setExpanded(true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    self.state.hoveredID = self.model.items.first?.id
+                    log("quicklook test: toggled=\(self.togglePreview()) visible=\(self.previewVisible)")
+                }
+            case "drophint", "drophint-split":
+                if preview == "drophint" { setExpanded(true) } else { openSplit() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.state.dragHint = true }
+            case "portal":
+                setExpanded(true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.state.trashTargeted = true }
+            case "crumple":
+                setExpanded(true)
+                if let f = model.items.first { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.crumple(self.model.icon(for: f.url)) } }
+            default: setExpanded(true)
+            }
+            return
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    @objc func screensChanged() {
+        closeSplit()
+        panel?.orderOut(nil)
+        buildPanel()
+    }
+
+    static func targetScreen() -> NSScreen {
+        NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    static func notchSize(on s: NSScreen) -> CGSize {
+        if s.safeAreaInsets.top > 0, let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
+            return CGSize(width: s.frame.width - l.width - r.width, height: s.safeAreaInsets.top)
+        }
+        // No notch: use a small pill in the middle of the menu bar.
+        return CGSize(width: 180, height: NSStatusBar.system.thickness)
+    }
+
+    func buildPanel() {
+        let screen = Self.targetScreen()
+        let notch = Self.notchSize(on: screen)
+        let expanded = Layout.notchExpanded(notch)
+        let splitWidth = Layout.panelWidth * 2 + Layout.panelGap
+        let splitHeight = Layout.splitBottom(notch)
+        let trashRoom = Layout.trashGap + Layout.trashSize
+        let below = max(trashRoom, Layout.trashGap + 6 + Layout.dropCard.height)
+        let winSize = CGSize(width: max(expanded.width, splitWidth) + 60,
+                             height: max(expanded.height, splitHeight) + below + 50)
+        let frame = NSRect(x: screen.frame.midX - winSize.width / 2,
+                           y: screen.frame.maxY - winSize.height,
+                           width: winSize.width, height: winSize.height)
+
+        notchRect = NSRect(x: screen.frame.midX - notch.width / 2 - 8,
+                           y: screen.frame.maxY - notch.height - 4,
+                           width: notch.width + 16, height: notch.height + 4)
+        // The hover area includes the trash bubble below the panel.
+        // Dragging a file into this area opens the panel, so you never need to reach the
+        // very top edge of the screen (dragging there opens Mission Control).
+        dropZone = NSRect(x: screen.frame.midX - 480, y: screen.frame.maxY - 320, width: 960, height: 320)
+        expandedRect = NSRect(x: screen.frame.midX - expanded.width / 2,
+                              y: screen.frame.maxY - expanded.height - trashRoom,
+                              width: expanded.width, height: expanded.height + trashRoom).insetBy(dx: -12, dy: -12)
+
+        let p = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isMovable = false
+        p.ignoresMouseEvents = true
+        p.contentView = NSHostingView(rootView: NotchView(model: model, state: state, notch: notch))
+        p.setFrame(frame, display: true)
+        p.orderFrontRegardless()
+        panel = p
+        state.expanded = false
+        state.split = false
+    }
+
+    var previewVisible: Bool { QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible }
+
+    /// Space while hovering a file opens Quick Look; Space again closes it.
+    func togglePreview() -> Bool {
+        guard state.expanded || state.split || previewVisible else { return false }
+        if previewVisible { QLPreviewPanel.shared().orderOut(nil); return true }
+        guard let url = state.hoveredID else { return false }
+        model.markTouched(url)
+        panel.previewer.url = url
+        previewing = true
+        panel.makeKey()
+        let ql = QLPreviewPanel.shared()!
+        ql.updateController()
+        ql.reloadData()
+        ql.makeKeyAndOrderFront(nil)
+        ql.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        return true
+    }
+
+    func tick() {
+        if previewing && !previewVisible {       // Quick Look was closed: take keyboard focus back for Esc
+            previewing = false
+            if state.split { panel.makeKey() }
+        }
+        let mouse = NSEvent.mouseLocation
+        // Is a file being dragged (from Finder or anywhere)? The drag pasteboard changes when a drag starts.
+        let dragPB = NSPasteboard(name: .drag)
+        if NSEvent.pressedMouseButtons == 0 {
+            dragBaseline = dragPB.changeCount
+            fileDragging = false
+        } else if !fileDragging && dragPB.changeCount != dragBaseline {
+            fileDragging = dragPB.types?.contains(.fileURL) ?? false
+        }
+        let hint = fileDragging && state.draggingURL == nil && (state.expanded || state.split)
+        if state.dragHint != hint { state.dragHint = hint }
+        if fileDragging && state.draggingURL == nil && !state.expanded && !state.split && dropZone.contains(mouse) {
+            waitForLeave = false
+            open()
+            return
+        }
+        if waitForLeave {
+            if !notchRect.contains(mouse) { waitForLeave = false }
+            return
+        }
+        if state.split { return }   // split panels stay until a click, a click away, or Esc
+        if !state.expanded {
+            if notchRect.contains(mouse) { open() }
+            return
+        }
+        // Stay open while the pointer is over the panel or a button is held (e.g. dragging a file out).
+        if expandedRect.contains(mouse) || NSEvent.pressedMouseButtons != 0 {
+            outsideSince = nil
+        } else if let since = outsideSince {
+            if Date().timeIntervalSince(since) > 0.25 { setExpanded(false) }
+        } else {
+            outsideSince = Date()
+        }
+    }
+
+    func open() {
+        state.pulse = nil
+        model.reload()
+        if model.items.count > Layout.perPanel { openSplit() } else { setExpanded(true) }
+    }
+
+    func setExpanded(_ on: Bool) {
+        outsideSince = nil
+        state.draggingURL = nil
+        if on { model.reload() }
+        state.expanded = on
+        panel.ignoresMouseEvents = !on
+        if on {
+            panel.makeKey()   // so Space can open Quick Look
+        } else {
+            state.saveTargeted = false
+            giveBackKeyboard()
+        }
+    }
+
+    /// Hand keyboard focus back to the app underneath once the closing animation is done.
+    func giveBackKeyboard() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.state.split, !self.state.expanded, self.panel.isKeyWindow else { return }
+            self.panel.orderOut(nil)
+            self.panel.orderFrontRegardless()
+        }
+    }
+
+    // MARK: Reacting to changes in the folder
+
+    func itemsWillChange(old: [DownloadItem], new: [DownloadItem]) {
+        teleportIfNeeded(old: old, new: new)
+        let oldIDs = Set(old.map(\.id))
+        let arrived = new.filter { !$0.isPartial && !oldIDs.contains($0.id) }
+        if let first = arrived.first {
+            sound("Tink")
+            if !state.expanded && !state.split { showPulse(Pulse(kind: .arrival, icon: model.icon(for: first.url))) }
+        }
+        if !old.isEmpty && new.isEmpty {
+            sound("Glass")
+            if state.expanded {
+                state.celebrateAt = Date()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.state.celebrateAt = nil }
+            } else { showPulse(Pulse(kind: .clean, icon: nil)) }
+        }
+    }
+
+    func showPulse(_ p: Pulse) {
+        state.pulse = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + (p.kind == .clean ? 2.4 : 2.0)) { [weak self] in
+            guard let self, self.state.pulse?.id == p.id else { return }
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { self.state.pulse = nil }
+        }
+    }
+
+    func crumple(_ icon: NSImage) {
+        trashSound()
+        state.trashFx = TrashFx(icon: icon)
+        func at(_ t: Double, _ anim: Animation, _ change: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { withAnimation(anim, change) }
+        }
+        at(0.02, .easeOut(duration: 0.12)) { self.state.trashFx?.phase = 1 }
+        at(0.14, .easeIn(duration: 0.16)) { self.state.trashFx?.phase = 2 }       // spirals in
+        at(0.30, .easeIn(duration: 0.16)) { self.state.trashFx?.phase = 3 }
+        at(0.46, .spring(response: 0.18, dampingFraction: 0.4)) { self.state.trashBounce = true }
+        at(0.60, .spring(response: 0.35, dampingFraction: 0.45)) { self.state.trashBounce = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.state.trashFx = nil }   // portal closes
+    }
+
+    func openSplit() {
+        state.draggingURL = nil
+        model.reload()
+        state.hoveredID = nil
+        state.split = true
+        panel.ignoresMouseEvents = false
+        panel.makeKey()   // so Esc reaches us; the panel does not activate the app
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.closeSplit()
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(panelResigned), name: NSWindow.didResignKeyNotification, object: panel)
+    }
+
+    @objc func panelResigned() {
+        if previewing { return }   // Quick Look took focus; keep the panels open
+        closeSplit()
+    }
+
+    // MARK: Teleport (split view: a file moving from the right panel into the left one)
+
+    func teleportIfNeeded(old: [DownloadItem], new: [DownloadItem]) {
+        guard state.split else { return }
+        let n = Layout.perPanel
+        let oldLeft = old.prefix(n).map(\.id)
+        let oldRight = Set(old.dropFirst(n).map(\.id))
+        let rightBefore = Array(old.dropFirst(n))
+        for (slot, item) in new.prefix(n).enumerated() where oldRight.contains(item.id) {
+            // Source: where the tile sits in the right panel. Destination: the left slot it lands in.
+            guard slot < oldLeft.count,
+                  let src = state.tileFrames[item.id],
+                  let dst = state.tileFrames[oldLeft[slot]] else { continue }
+            let iconCenter = { (r: CGRect) in CGPoint(x: r.midX, y: r.minY + 9 + 24) }
+            if state.frozenRight == nil { state.frozenRight = rightBefore }   // hold the right panel still
+            startTeleport(item.id, icon: model.icon(for: item.url), from: iconCenter(src), to: iconCenter(dst))
+        }
+    }
+
+    func startTeleport(_ url: URL, icon: NSImage, from: CGPoint, to: CGPoint) {
+        let t = Teleport(url: url, icon: icon, from: from, to: to)
+        // Skip the teleport sound when it was set off by a trash, so the trash sound is heard.
+        if state.activeTeleports == 0, Date().timeIntervalSince(lastTrashSound) > 1.5 { sound("Bottle") }
+        state.teleporting.insert(url)
+        state.rightHidden.insert(url)
+        state.activeTeleports += 1
+        state.teleports.append(t)
+        let slow = Double(ProcessInfo.processInfo.environment["DN_SLOWMO"] ?? "") ?? 1
+        func step(_ at: Double, _ anim: Animation?, _ change: @escaping (inout Teleport) -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + at * slow) { [weak self] in
+                guard let self, let i = self.state.teleports.firstIndex(where: { $0.id == t.id }) else { return }
+                if let anim { withAnimation(anim) { change(&self.state.teleports[i]) } }
+                else { change(&self.state.teleports[i]) }
+            }
+        }
+        step(0.02, .spring(response: 0.25, dampingFraction: 0.6)) { $0.sourceOpen = true }        // portal opens
+        step(0.12, .easeIn(duration: 0.15)) { $0.ghostShown = false }                            // file zips in
+        step(0.25, .easeOut(duration: 0.12)) { $0.sourceOpen = false }                           // portal closes
+        step(0.25, .spring(response: 0.25, dampingFraction: 0.6)) { $0.destOpen = true }          // other one opens
+        step(0.28, nil) { $0.ghostAtDest = true }
+        step(0.34, .spring(response: 0.34, dampingFraction: 0.58)) { $0.ghostShown = true }      // file pops out
+        step(0.53, .easeIn(duration: 0.15)) { $0.destOpen = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55 * slow) { [weak self] in
+            withAnimation(.easeOut(duration: 0.2)) { _ = self?.state.teleporting.remove(url) }  // name fades in
+        }
+        // Once the file has landed, let the right panel slide its files up into the gap.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * slow) { [weak self] in
+            guard let self else { return }
+            self.state.activeTeleports -= 1
+            if self.state.activeTeleports <= 0 {
+                self.state.activeTeleports = 0
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) { self.state.frozenRight = nil }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3 * slow) { [weak self] in
+            guard let self else { return }
+            self.state.teleports.removeAll { $0.id == t.id }
+            if self.state.frozenRight == nil { self.state.rightHidden.remove(url) }
+        }
+    }
+
+    func closeSplit() {
+        guard state.split else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: panel)
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        state.split = false
+        state.hoveredID = nil
+        state.draggingURL = nil
+        state.teleports.removeAll()
+        state.teleporting.removeAll()
+        state.rightHidden.removeAll()
+        state.frozenRight = nil
+        state.activeTeleports = 0
+        state.saveTargeted = false
+        if previewVisible { QLPreviewPanel.shared().orderOut(nil) }
+        previewing = false
+        panel.ignoresMouseEvents = true
+        waitForLeave = true
+        giveBackKeyboard()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
