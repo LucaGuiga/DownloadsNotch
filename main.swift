@@ -18,6 +18,35 @@ func log(_ msg: String) {
     }
 }
 
+/// Cmd+Z in the open notch undoes the last change made from it: to do edits, trashed downloads,
+/// files copied in by a drop. Each entry checks the world still looks like it did right after the change,
+/// so it never undoes over something edited elsewhere since.
+final class UndoStack {
+    static let shared = UndoStack()
+    private var entries: [(label: String, undo: () -> Bool)] = []
+    func push(_ label: String, _ undo: @escaping () -> Bool) {
+        let add = { self.entries.append((label, undo)); if self.entries.count > 50 { self.entries.removeFirst() } }
+        if Thread.isMainThread { add() } else { DispatchQueue.main.async(execute: add) }
+    }
+    /// Returns the label of what was undone, or nil if there was nothing (or it could not be undone).
+    func undo() -> String? {
+        while let e = entries.popLast() {
+            if e.undo() { log("undo: \(e.label)"); return e.label }
+            log("undo: skipped \(e.label), changed since")
+        }
+        return nil
+    }
+}
+
+/// Puts trashed files back where they were. `moved` maps original location to location in the Trash.
+func untrash(_ moved: [URL: URL]) -> Bool {
+    var any = false
+    for (orig, inTrash) in moved where !FileManager.default.fileExists(atPath: orig.path) {
+        if (try? FileManager.default.moveItem(at: inTrash, to: orig)) != nil { any = true }
+    }
+    return any
+}
+
 // MARK: - Model
 
 struct DownloadItem: Identifiable, Equatable {
@@ -168,8 +197,10 @@ final class DownloadsModel: ObservableObject {
     func reveal(_ item: DownloadItem) { NSWorkspace.shared.activateFileViewerSelecting([item.url]); markTouched(item.url) }
     func openFolder() { NSWorkspace.shared.open(folder) }
     func trash(_ item: DownloadItem) {
-        NSWorkspace.shared.recycle([item.url]) { [weak self] _, err in
+        NSWorkspace.shared.recycle([item.url]) { [weak self] done, err in
             if err == nil { self?.onTrashed?() }
+            if !done.isEmpty { UndoStack.shared.push("trash \(item.url.lastPathComponent)") { [weak self] in
+                defer { self?.reload() }; return untrash(done) } }
             self?.reload()
         }
     }
@@ -185,6 +216,8 @@ final class DownloadsModel: ObservableObject {
         NSWorkspace.shared.recycle(urls) { [weak self] done, err in
             log("tidy: trashed \(done.count) installer(s)" + (err.map { ", error \($0)" } ?? ""))
             if !done.isEmpty { self?.onTrashed?() }
+            if !done.isEmpty { UndoStack.shared.push("tidy installers") { [weak self] in
+                defer { self?.reload() }; return untrash(done) } }
             self?.reload()
         }
     }
@@ -207,7 +240,14 @@ final class DownloadsModel: ObservableObject {
             n += 1
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            do { try FileManager.default.copyItem(at: src, to: dest); log("saved \(src.path) -> \(dest.lastPathComponent)") }
+            do {
+                try FileManager.default.copyItem(at: src, to: dest); log("saved \(src.path) -> \(dest.lastPathComponent)")
+                UndoStack.shared.push("copy in \(dest.lastPathComponent)") {
+                    guard FileManager.default.fileExists(atPath: dest.path) else { return false }
+                    NSWorkspace.shared.recycle([dest]) { [weak self] _, _ in self?.reload() }
+                    return true
+                }
+            }
             catch { log("save failed \(src.path): \(error)") }
         }
     }
@@ -223,9 +263,11 @@ final class DownloadsModel: ObservableObject {
         guard parent == folder.resolvingSymlinksInPath().standardizedFileURL.path else {
             log("trash: skipped \(file.path), not in \(folder.path)"); return
         }
-        NSWorkspace.shared.recycle([file]) { [weak self] _, err in
+        NSWorkspace.shared.recycle([file]) { [weak self] done, err in
             log(err == nil ? "trash: moved \(file.lastPathComponent)" : "trash: failed \(file.path): \(err!)")
             if err == nil { self?.onTrashed?() }
+            if !done.isEmpty { UndoStack.shared.push("trash \(file.lastPathComponent)") { [weak self] in
+                defer { self?.reload() }; return untrash(done) } }
             self?.reload()
         }
     }
@@ -266,6 +308,12 @@ final class NotchState: ObservableObject {
         didSet { UserDefaults.standard.set(showTodos, forKey: "todos") }
     }
     @Published var todoDraft = ""               // text in the "Add a task" field
+    // Time editor for one task (no @State available: these live here)
+    @Published var editingTodo: String?         // the raw line of the task being edited
+    @Published var editDue = Date()
+    @Published var editDoBy = Date()
+    @Published var editDueSet = true
+    @Published var editDoBySet = true
     var onTrashDrop: ((NSImage) -> Void)?
     var onAction: (() -> Void)?       // a file was opened or revealed
     var onDismiss: (() -> Void)?      // clicked empty space around the split panels
@@ -1843,10 +1891,17 @@ final class TodoStore: ObservableObject {
         return lines.firstIndex(of: item.line)
     }
 
-    private func save() {
+    private var text: String { lines.joined(separator: "\n") }
+
+    /// Write the file. With an undo label, Cmd+Z can put back `before` (only if nobody changed the file since).
+    private func save(_ label: String? = nil, before: String? = nil) {
         do {
-            try lines.joined(separator: "\n").write(to: Self.url, atomically: true, encoding: .utf8)
+            let after = text
+            try after.write(to: Self.url, atomically: true, encoding: .utf8)
             log("todo: saved")
+            if let label, let before, before != after {
+                UndoStack.shared.push(label) { [weak self] in self?.restore(before, ifStill: after) ?? false }
+            }
         } catch {
             self.error = "Couldn't save: \(error.localizedDescription)"
             log("todo: save failed \(error)")
@@ -1854,25 +1909,65 @@ final class TodoStore: ObservableObject {
         load()
     }
 
+    private func restore(_ old: String, ifStill expected: String) -> Bool {
+        guard let cur = try? String(contentsOf: Self.url, encoding: .utf8), cur == expected else { return false }
+        lines = old.components(separatedBy: "\n")
+        save()
+        return true
+    }
+
+    /// Times are written as "Dec 3, 2026 5:00 PM"; anything else (like "TBD") is left as text.
+    static let stored: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d, yyyy h:mm a"; return f }()
+    static func date(_ s: String?) -> Date? { s.flatMap { stored.date(from: $0) } }
+    static func show(_ s: String) -> String {
+        guard let d = stored.date(from: s) else { return s }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        let thisYear = Calendar.current.isDate(d, equalTo: Date(), toGranularity: .year)
+        f.dateFormat = thisYear ? "EEE MMM d, h:mm a" : "EEE MMM d yyyy, h:mm a"
+        return f.string(from: d)
+    }
+
+    /// Replace the Due and Do by parts of a task's line (nil = TBD). Other details stay as they are.
+    func setTimes(_ item: TodoItem, due: Date?, doBy: Date?) {
+        guard let i = currentIndex(of: item) else { return }
+        let before = text
+        let l = lines[i]
+        guard let end = l.range(of: "**", range: (l.range(of: "**")?.upperBound ?? l.startIndex)..<l.endIndex) else { return }
+        let head = String(l[..<end.upperBound])
+        var tail = String(l[end.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if tail.hasPrefix("- ") { tail = String(tail.dropFirst(2)) }
+        let rest = tail.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("Due:") && !$0.hasPrefix("Do by:") }
+        let parts = ["Due: " + (due.map(Self.stored.string) ?? "TBD"), "Do by: " + (doBy.map(Self.stored.string) ?? "TBD")] + rest
+        lines[i] = head + " - " + parts.joined(separator: " | ")
+        save("times for \(item.title)", before: before)
+    }
+
     func toggle(_ item: TodoItem) {
         guard let i = currentIndex(of: item) else { return }
+        let before = text
         let l = lines[i]
         if let r = l.range(of: "- [ ] ") { lines[i] = l.replacingCharacters(in: r, with: "- [x] ") }
         else if let r = l.range(of: "- [x] ") ?? l.range(of: "- [X] ") { lines[i] = l.replacingCharacters(in: r, with: "- [ ] ") }
-        save()
+        save("check \(item.title)", before: before)
     }
 
     func delete(_ item: TodoItem) {
         guard let i = currentIndex(of: item) else { return }
+        let before = text
         lines.remove(at: i)
-        save()
+        save("delete \(item.title)", before: before)
     }
 
     /// New tasks go at the end of the "## To Do" section, in the list's format, with times left as TBD.
-    func add(_ title: String) {
+    /// Returns the new line, so the panel can open the time editor for it.
+    @discardableResult
+    func add(_ title: String) -> String? {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty else { return nil }
         load()
+        let before = text
         let newLine = "- [ ] **\(t)** - Due: TBD | Do by: TBD"
         if let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "## to do" }) {
             var at = header + 1
@@ -1885,12 +1980,14 @@ final class TodoStore: ObservableObject {
         } else {
             if lines.last == "" { lines.insert(newLine, at: lines.count - 1) } else { lines.append(newLine) }
         }
-        save()
+        save("add \(t)", before: before)
+        return newLine
     }
 
     /// Move a task to the end of a "### category" section inside "## To Do" (section created if missing).
     func move(_ item: TodoItem, to category: String) {
         guard let from = currentIndex(of: item) else { return }
+        let before = text
         let line = lines.remove(at: from)
         let isHeading = { (l: String) in l.trimmingCharacters(in: .whitespaces) == "### \(category)" }
         if let h = lines.firstIndex(where: isHeading) {
@@ -1903,17 +2000,18 @@ final class TodoStore: ObservableObject {
             while at > 0, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
             lines.insert(contentsOf: ["", "### \(category)", line], at: at)
         }
-        save()
+        save("move \(item.title)", before: before)
     }
 
     /// Delete every checked task (any section).
-    func clearDone() {
+    func clearDone(undoable: Bool = true) {
         load()
+        let before = text
         let doneIdx = lines.indices.filter { Self.parse(lines[$0], $0)?.done == true }
         guard !doneIdx.isEmpty else { return }
         for i in doneIdx.reversed() { lines.remove(at: i) }
         log("todo: cleared \(doneIdx.count) checked")
-        save()
+        save(undoable ? "clear checked" : nil, before: before)
     }
 
     /// Checked tasks only last for the day they were checked: on the first check after midnight
@@ -1924,16 +2022,33 @@ final class TodoStore: ObservableObject {
         let today = f.string(from: Date())
         let last = UserDefaults.standard.string(forKey: Self.dayKey)
         UserDefaults.standard.set(today, forKey: Self.dayKey)
-        if let last, last != today { clearDone() }
+        if let last, last != today { clearDone(undoable: false) }
     }
 }
 
 struct TodoRow: View {
     let item: TodoItem
     @ObservedObject var store: TodoStore
+    @ObservedObject var state: NotchState
     var body: some View {
-        let when = [item.due.map { "Due \($0)" }, item.doBy.map { "Do by \($0)" }].compactMap { $0 }.joined(separator: " · ")
-        HStack(alignment: .top, spacing: 9) {
+        VStack(alignment: .leading, spacing: 6) {
+            rowBody
+            if state.editingTodo == item.line { TimeEditor(item: item, store: store, state: state) }
+        }
+    }
+    func beginEdit() {
+        let five = Calendar.current.date(bySettingHour: 17, minute: 0, second: 0, of: Date()) ?? Date()
+        state.editDue = TodoStore.date(item.due) ?? five
+        state.editDoBy = TodoStore.date(item.doBy) ?? TodoStore.date(item.due) ?? five
+        state.editDueSet = true
+        state.editDoBySet = true
+        state.editingTodo = item.line
+    }
+    var overdue: Bool { !item.done && (TodoStore.date(item.due).map { $0 < Date() } ?? false) }
+    var rowBody: some View {
+        let when = [item.due.map { "Due \(TodoStore.show($0))" }, item.doBy.map { "Do by \(TodoStore.show($0))" }]
+            .compactMap { $0 }.joined(separator: " · ")
+        return HStack(alignment: .top, spacing: 9) {
             Button { store.toggle(item) } label: {
                 Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15))
@@ -1947,9 +2062,18 @@ struct TodoRow: View {
                     .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
                     .strikethrough(item.done, color: Palette.todoDone.opacity(0.7))
                     .lineLimit(2)
-                if !when.isEmpty {
-                    Text(when).font(.system(size: 10)).foregroundColor(.white.opacity(0.45)).lineLimit(1)
+                Button { state.editingTodo == item.line ? (state.editingTodo = nil) : beginEdit() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock").font(.system(size: 9))
+                        Text(when.isEmpty ? "Set times" : when).lineLimit(1)
+                        if overdue { Text("overdue").fontWeight(.semibold).foregroundColor(Palette.todoOpen) }
+                    }
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.45))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Set the due and do by times")
             }
             Spacer(minLength: 0)
         }
@@ -1957,12 +2081,57 @@ struct TodoRow: View {
         .help(item.details.isEmpty ? item.title : item.details)
         .contextMenu {
             Button(item.done ? "Mark as not done" : "Mark as done") { store.toggle(item) }
+            Button("Set times…") { beginEdit() }
             Menu("Move to") {
                 ForEach(store.categories.filter { $0 != item.category }, id: \.self) { c in
                     Button(c) { store.move(item, to: c) }
                 }
             }
             Button("Delete", role: .destructive) { store.delete(item) }
+        }
+    }
+}
+
+/// Inline editor under a task: a date and time for Due and for Do by, each can be left as TBD.
+struct TimeEditor: View {
+    let item: TodoItem
+    @ObservedObject var store: TodoStore
+    @ObservedObject var state: NotchState
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            line("Due", $state.editDue, $state.editDueSet)
+            line("Do by", $state.editDoBy, $state.editDoBySet)
+            HStack {
+                Spacer()
+                Button("Cancel") { state.editingTodo = nil }
+                Button("Save") {
+                    store.setTimes(item, due: state.editDueSet ? state.editDue : nil,
+                                   doBy: state.editDoBySet ? state.editDoBy : nil)
+                    state.editingTodo = nil
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
+        .padding(.leading, 24)
+    }
+    func line(_ label: String, _ date: Binding<Date>, _ on: Binding<Bool>) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.system(size: 11)).foregroundColor(.white.opacity(0.7)).frame(width: 38, alignment: .leading)
+            if on.wrappedValue {
+                DatePicker("", selection: date, displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden()
+                    .datePickerStyle(.stepperField)
+                    .controlSize(.small)
+                Button { on.wrappedValue = false } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundColor(.white.opacity(0.4)).help("Set to TBD")
+            } else {
+                Text("TBD").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
+                Button("Set") { on.wrappedValue = true }.controlSize(.small)
+            }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -2003,12 +2172,12 @@ struct TodoPanel: View {
                         Text(c.isEmpty ? "Not sorted" : c)
                             .font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.5))
                             .padding(.top, 2)
-                        ForEach(open.filter { $0.category == c }) { TodoRow(item: $0, store: store) }
+                        ForEach(open.filter { $0.category == c }) { TodoRow(item: $0, store: store, state: state) }
                     }
                     if !done.isEmpty {
                         Text("Done today · clears at midnight").font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.35))
                             .padding(.top, 4)
-                        ForEach(done) { TodoRow(item: $0, store: store) }
+                        ForEach(done) { TodoRow(item: $0, store: store, state: state) }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2020,7 +2189,16 @@ struct TodoPanel: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(.white)
-                    .onSubmit { store.add(state.todoDraft); state.todoDraft = "" }
+                    .onSubmit {
+                        // A new task has no times yet: open its time editor right away.
+                        if let line = store.add(state.todoDraft), let item = store.items.first(where: { $0.line == line }) {
+                            let five = Calendar.current.date(bySettingHour: 17, minute: 0, second: 0, of: Date()) ?? Date()
+                            state.editDue = five; state.editDoBy = five
+                            state.editDueSet = true; state.editDoBySet = true
+                            state.editingTodo = item.line
+                        }
+                        state.todoDraft = ""
+                    }
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
@@ -2125,6 +2303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let preview = ProcessInfo.processInfo.environment["DN_PREVIEW"] {
             switch preview {
             case "split": openSplit()
+            case "todoedit":                   // split view with the time editor open on the first open task
+                openSplit()
+                todos.load()
+                if let first = todos.items.first(where: { !$0.done }) { state.editingTodo = first.line }
             case "pulse": showPulse(Pulse(kind: .arrival, icon: model.items.first.map { model.icon(for: $0.url) }))
             case "clean": showPulse(Pulse(kind: .clean, icon: nil))
             case "quicklook":
@@ -2438,26 +2620,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // While the notch is open, Esc is registered as a system hot key, so it works even when another app
     // has the keyboard (no Accessibility permission needed). It is released as soon as the notch closes,
     // so Esc goes back to normal everywhere else.
+    // Cmd+Z works the same way: registered only while the notch is open.
     var escHotKey: EventHotKeyRef?
+    var undoHotKey: EventHotKeyRef?
     var hotKeyHandler: EventHandlerRef?
 
     func setEscHotKey(_ on: Bool) {
         if on, escHotKey == nil {
             if hotKeyHandler == nil {
                 var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-                InstallEventHandler(GetApplicationEventTarget(), { _, _, ud in
-                    guard let ud else { return OSStatus(eventNotHandledErr) }
+                InstallEventHandler(GetApplicationEventTarget(), { _, event, ud in
+                    guard let ud, let event else { return OSStatus(eventNotHandledErr) }
+                    var hk = EventHotKeyID()
+                    GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                      nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
                     let me = Unmanaged<AppDelegate>.fromOpaque(ud).takeUnretainedValue()
-                    DispatchQueue.main.async { _ = me.escapePressed() }
+                    DispatchQueue.main.async { if hk.id == 2 { me.undoPressed() } else { _ = me.escapePressed() } }
                     return noErr
                 }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
             }
-            let id = EventHotKeyID(signature: OSType(0x444E_4553), id: 1)   // "DNES"
-            let err = RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &escHotKey)
+            var err = RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: OSType(0x444E_4553), id: 1),
+                                          GetApplicationEventTarget(), 0, &escHotKey)
             if err != noErr { escHotKey = nil; log("esc hot key failed \(err)") }
-        } else if !on, let k = escHotKey {
-            UnregisterEventHotKey(k)
-            escHotKey = nil
+            err = RegisterEventHotKey(UInt32(kVK_ANSI_Z), UInt32(cmdKey), EventHotKeyID(signature: OSType(0x444E_4553), id: 2),
+                                      GetApplicationEventTarget(), 0, &undoHotKey)
+            if err != noErr { undoHotKey = nil; log("undo hot key failed \(err)") }
+        } else if !on {
+            if let k = escHotKey { UnregisterEventHotKey(k); escHotKey = nil }
+            if let k = undoHotKey { UnregisterEventHotKey(k); undoHotKey = nil }
+        }
+    }
+
+    func undoPressed() {
+        state.editingTodo = nil
+        if UndoStack.shared.undo() != nil {
+            if state.soundsOn { NSSound(named: "Pop")?.play() }
+            model.reload(); todos.load()
+        } else {
+            NSSound.beep()
         }
     }
 
