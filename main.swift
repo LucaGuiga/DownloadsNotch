@@ -1816,11 +1816,11 @@ struct TodoItem: Identifiable, Equatable {
     var category = ""      // the "### Category" heading the task sits under ("" = not sorted yet)
 }
 
-/// Reads and writes ~/GitHub/ToDo/TASKS.md (override with DN_TODO_FILE). The file stays the source of truth,
+/// Reads and writes the ToDo folder in iCloud Drive (iCloud Drive/ToDo/TASKS.md) (override with DN_TODO_FILE). The file stays the source of truth,
 /// so Claude or a text editor can change it too; the panel reloads within a second when it changes.
 final class TodoStore: ObservableObject {
     static let url = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DN_TODO_FILE"]
-                         ?? NSHomeDirectory() + "/GitHub/ToDo/TASKS.md")
+                         ?? NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/ToDo/TASKS.md")
     @Published var items: [TodoItem] = []
     @Published var error: String?
     @Published var categories: [String] = []   // in file order
