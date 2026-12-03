@@ -285,6 +285,7 @@ enum Layout {
 
     static let wing: CGFloat = 40                             // notch side extensions for a pulse
     static let dlWing: CGFloat = 48                           // notch side extensions while downloading
+    static let countWing: CGFloat = 36                        // always on download count, left of the notch
     static let dlBar: CGFloat = 7                             // extra notch height for the download bar
     static let dropCard = CGSize(width: 460, height: 132)     // drop-to-save box below the panels
     static let trashSize: CGFloat = 46
@@ -435,6 +436,26 @@ struct ProgressRing: View {
 }
 
 /// The notch briefly grows wings: the new file's icon and a download arrow, or sparkles and a check.
+/// A small black extension on the left of the closed notch showing how many files are in Downloads.
+struct CountWing: View {
+    let count: Int
+    let notch: CGSize
+    var body: some View {
+        let tuck: CGFloat = 12                     // part hidden under the notch, so the join is seamless
+        Text("\(count)")
+            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            .foregroundColor(.white.opacity(0.85))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(width: Layout.countWing, height: notch.height)
+            .padding(.trailing, tuck)
+            .background(UnevenRoundedRectangle(bottomLeadingRadius: 10, style: .continuous).fill(Color.black))
+            .offset(x: -(notch.width / 2 + Layout.countWing / 2 - tuck / 2))
+            .allowsHitTesting(false)
+            .help("Files in Downloads")
+    }
+}
+
 struct PulseWings: View {
     let pulse: Pulse
     let height: CGFloat
@@ -740,7 +761,16 @@ struct TileView: View {
         .onTapGesture(perform: open)
         .onDrag {
             state.draggingURL = item.url
-            return NSItemProvider(object: item.url as NSURL)
+            // Hand over the real file's path. NSItemProvider(object: NSURL) made SwiftUI copy the file
+            // into ~/Library/Caches/com.apple.SwiftUI.Drag-* and offer that copy instead, which
+            // Terminal (and others) did not receive in time.
+            let p = NSItemProvider()
+            p.suggestedName = item.url.lastPathComponent
+            let urlData = item.url.dataRepresentation
+            p.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
+                done(urlData, nil); return nil
+            }
+            return p
         }
         .contextMenu {
             Button("Open", action: open).disabled(item.isPartial)
@@ -1026,7 +1056,13 @@ struct NotchView: View {
                 SparkleBurst(start: p.start)
                     .padding(.top, notch.height - 66)
             }
-            notchBody
+            // Always on download count, left of the closed notch. Hidden while open (the header shows it)
+            // and while the arrival pulse or download wings use the sides.
+            if !state.expanded && !state.split && state.pulse == nil && !model.items.contains(where: \.isPartial) {
+                CountWing(count: model.items.count, notch: notch)
+                    .transition(.opacity)
+            }
+            notchBody      // drawn on top, so the wing's inner edge tucks under the notch
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .coordinateSpace(name: "notch")
