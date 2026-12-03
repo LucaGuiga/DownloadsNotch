@@ -3,7 +3,7 @@ set -e
 cd "$(dirname "$0")"
 APP="build/Downloads Notch.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
-swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/DownloadsNotch" -framework AppKit -framework SwiftUI -framework CoreWLAN -framework CoreLocation
+swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/DownloadsNotch" -framework AppKit -framework SwiftUI -framework CoreWLAN -framework CoreLocation -framework Carbon
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

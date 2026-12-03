@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import Quartz
 import CoreWLAN
 import CoreLocation
+import Carbon.HIToolbox
 
 // MARK: - Log (~/Library/Logs/DownloadsNotch.log)
 
@@ -2118,10 +2119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return e }
             if self.panel.firstResponder is NSTextView { return e }               // typing in "Add a task"
             if e.keyCode == 49, self.togglePreview() { return nil }                // Space: Quick Look
-            if e.keyCode == 53 {                                                  // Esc
-                if self.previewVisible { QLPreviewPanel.shared().orderOut(nil); return nil }
-                if self.state.split { self.closeSplit(); return nil }
-            }
+            if e.keyCode == 53, self.escapePressed() { return nil }               // Esc
             return e
         }
         if let preview = ProcessInfo.processInfo.environment["DN_PREVIEW"] {
@@ -2245,6 +2243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previewing = false
             if state.split { panel.makeKey() }
         }
+        setEscHotKey(state.expanded || state.split)
         let mouse = NSEvent.mouseLocation
         // Is a file being dragged (from Finder or anywhere)? The drag pasteboard changes when a drag starts.
         let dragPB = NSPasteboard(name: .drag)
@@ -2433,6 +2432,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.state.teleports.removeAll { $0.id == t.id }
             if self.state.frozenRight == nil { self.state.rightHidden.remove(url) }
         }
+    }
+
+    // MARK: Esc closes the notch from anywhere
+    // While the notch is open, Esc is registered as a system hot key, so it works even when another app
+    // has the keyboard (no Accessibility permission needed). It is released as soon as the notch closes,
+    // so Esc goes back to normal everywhere else.
+    var escHotKey: EventHotKeyRef?
+    var hotKeyHandler: EventHandlerRef?
+
+    func setEscHotKey(_ on: Bool) {
+        if on, escHotKey == nil {
+            if hotKeyHandler == nil {
+                var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+                InstallEventHandler(GetApplicationEventTarget(), { _, _, ud in
+                    guard let ud else { return OSStatus(eventNotHandledErr) }
+                    let me = Unmanaged<AppDelegate>.fromOpaque(ud).takeUnretainedValue()
+                    DispatchQueue.main.async { _ = me.escapePressed() }
+                    return noErr
+                }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
+            }
+            let id = EventHotKeyID(signature: OSType(0x444E_4553), id: 1)   // "DNES"
+            let err = RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &escHotKey)
+            if err != noErr { escHotKey = nil; log("esc hot key failed \(err)") }
+        } else if !on, let k = escHotKey {
+            UnregisterEventHotKey(k)
+            escHotKey = nil
+        }
+    }
+
+    /// Esc: close Quick Look first, then the notch. The notch stays shut until the pointer leaves it.
+    @discardableResult
+    func escapePressed() -> Bool {
+        if previewVisible { QLPreviewPanel.shared().orderOut(nil); return true }
+        if state.split { closeSplit(); return true }
+        if state.expanded { setExpanded(false); waitForLeave = true; return true }
+        return false
     }
 
     func closeSplit() {
