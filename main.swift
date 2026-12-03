@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import Quartz
+import CoreWLAN
+import CoreLocation
 
 // MARK: - Log (~/Library/Logs/DownloadsNotch.log)
 
@@ -259,6 +261,10 @@ final class NotchState: ObservableObject {
     @Published var showStats: Bool = UserDefaults.standard.object(forKey: "stats") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showStats, forKey: "stats") }
     }
+    @Published var showTodos: Bool = UserDefaults.standard.object(forKey: "todos") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showTodos, forKey: "todos") }
+    }
+    @Published var todoDraft = ""               // text in the "Add a task" field
     var onTrashDrop: ((NSImage) -> Void)?
     var onAction: (() -> Void)?       // a file was opened or revealed
     var onDismiss: (() -> Void)?      // clicked empty space around the split panels
@@ -293,7 +299,7 @@ enum Layout {
 
     // System stats panel, to the right of the files.
     static var statsWidth: CGFloat = 300                      // shrunk in buildPanel on narrow screens
-    static let statsHeight: CGFloat = 336
+    static let statsHeight: CGFloat = 535
     static func statsTop(_ notch: CGSize) -> CGFloat { notch.height + panelTopGap }
     /// Center of the stats panel, measured from the screen's center.
     static func statsX(split: Bool) -> CGFloat {
@@ -381,6 +387,8 @@ enum Palette {
     static let cyan = Color(red: 0.35, green: 0.85, blue: 1)
     static let violet = Color(red: 0.62, green: 0.4, blue: 1)
     static let green = Color(red: 0.35, green: 0.9, blue: 0.5)
+    static let todoOpen = Color(red: 1.0, green: 0.42, blue: 0.40)   // to do: not done (red)
+    static let todoDone = Color(red: 0.38, green: 0.66, blue: 1.0)   // to do: checked (blue)
     static let gold = Color(red: 1, green: 0.84, blue: 0.35)
 }
 
@@ -439,20 +447,32 @@ struct ProgressRing: View {
 /// A small black extension on the left of the closed notch showing how many files are in Downloads.
 struct CountWing: View {
     let count: Int
+    let todoOpen: Int?      // nil when the to do list is turned off
+    let todoDone: Int
     let notch: CGSize
     var body: some View {
         let tuck: CGFloat = 12                     // part hidden under the notch, so the join is seamless
-        Text("\(count)")
-            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-            .foregroundColor(.white.opacity(0.85))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .frame(width: Layout.countWing, height: notch.height)
+        let slot: CGFloat = 22                     // one number (fits 3 digits)
+        let width = todoOpen == nil ? Layout.countWing : Layout.countWing + slot * 2
+        HStack(spacing: 0) {
+            if let todoOpen {
+                num(todoOpen, Palette.todoOpen).frame(width: slot)
+                num(todoDone, Palette.todoDone).frame(width: slot)
+            }
+            num(count, .white.opacity(0.85)).frame(width: todoOpen == nil ? Layout.countWing : slot + 6)
+        }
+            .frame(width: width, height: notch.height, alignment: .trailing)
             .padding(.trailing, tuck)
             .background(UnevenRoundedRectangle(bottomLeadingRadius: 10, style: .continuous).fill(Color.black))
-            .offset(x: -(notch.width / 2 + Layout.countWing / 2 - tuck / 2))
+            .offset(x: -(notch.width / 2 + width / 2 - tuck / 2))
             .allowsHitTesting(false)
-            .help("Files in Downloads")
+    }
+    private func num(_ n: Int, _ c: Color) -> some View {
+        Text("\(n)")
+            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            .foregroundColor(c)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
     }
 }
 
@@ -821,6 +841,7 @@ struct HeaderButtons: View {
                 .disabled(installers == 0)
                 Toggle("Sounds", isOn: $state.soundsOn)
                 Toggle("System stats", isOn: $state.showStats)
+                Toggle("To do list", isOn: $state.showTodos)
                 Divider()
                 Button("Quit Downloads Notch") { NSApp.terminate(nil) }
             } label: {
@@ -1016,6 +1037,7 @@ struct NotchView: View {
     @ObservedObject var model: DownloadsModel
     @ObservedObject var state: NotchState
     let stats: SystemStats
+    @ObservedObject var todos: TodoStore
     let notch: CGSize
 
     static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
@@ -1034,6 +1056,10 @@ struct NotchView: View {
             if state.showStats && (state.expanded || state.split) {
                 StatsSide(split: state.split, notch: notch, stats: stats, state: state)
                     .transition(.scale(scale: 0.9, anchor: .leading).combined(with: .opacity))
+            }
+            if state.showTodos && (state.expanded || state.split) {
+                TodoSide(split: state.split, notch: notch, store: todos, state: state)
+                    .transition(.scale(scale: 0.9, anchor: .trailing).combined(with: .opacity))
             }
             if state.dragHint && (state.expanded || state.split) {
                 // Drop box below the panels, well away from the top edge of the screen.
@@ -1059,7 +1085,9 @@ struct NotchView: View {
             // Always on download count, left of the closed notch. Hidden while open (the header shows it)
             // and while the arrival pulse or download wings use the sides.
             if !state.expanded && !state.split && state.pulse == nil && !model.items.contains(where: \.isPartial) {
-                CountWing(count: model.items.count, notch: notch)
+                CountWing(count: model.items.count,
+                          todoOpen: state.showTodos ? todos.items.filter { !$0.done }.count : nil,
+                          todoDone: todos.items.filter(\.done).count, notch: notch)
                     .transition(.opacity)
             }
             notchBody      // drawn on top, so the wing's inner edge tucks under the notch
@@ -1182,8 +1210,32 @@ struct StatsSnapshot {
     var minutesLeft: Int?
     var watts: Double?, adapterWatts: Int?
     var health: Int?, cycles: Int?
+    var batteryCondition: String?        // macOS's own verdict: "Good", "Check Battery", ...
+    var wifiOn = false
+    var wifiName: String?                // macOS hides this unless the app has Location access
+    var wifiRSSI: Int?, wifiNoise: Int?  // dBm
+    var wifiRate: Double?                // link speed, Mbps
+    var wifiBand: String?, wifiChannel: Int?
+    var topApps: [TopApp]?               // busiest processes by CPU
     var thermal = ProcessInfo.ThermalState.nominal
     var uptime: TimeInterval = 0
+}
+
+struct TopApp: Hashable {
+    let name: String
+    let cpu: Double        // percent of one core, like Activity Monitor (can pass 100)
+    let mem: UInt64        // bytes
+}
+
+/// Asks once for Location access: macOS only reveals the Wi-Fi network name to apps that have it.
+final class LocationAsk: NSObject, CLLocationManagerDelegate {
+    static let shared = LocationAsk()
+    let manager = CLLocationManager()
+    func askIfNeeded() {
+        guard manager.authorizationStatus == .notDetermined else { return }
+        manager.delegate = self
+        manager.requestWhenInUseAuthorization()
+    }
 }
 
 /// Reads CPU, memory, GPU, disk, network and power once a second, only while the panel is showing.
@@ -1195,6 +1247,8 @@ final class SystemStats: ObservableObject {
     private var lastDisk: (UInt64, UInt64)?
     private var lastTime = Date()
     private var slowAt = Date.distantPast
+    private var topAt = Date.distantPast
+    private var topRunning = false
 
     func start() {
         guard timer == nil else { return }
@@ -1205,7 +1259,7 @@ final class SystemStats: ObservableObject {
 
     func stop() {
         timer?.invalidate(); timer = nil
-        lastCPU = nil; lastNet = [:]; lastDisk = nil; slowAt = .distantPast
+        lastCPU = nil; lastNet = [:]; lastDisk = nil; slowAt = .distantPast; topAt = .distantPast
     }
 
     func sample() {
@@ -1226,7 +1280,83 @@ final class SystemStats: ObservableObject {
             s.ip = Self.localIP()
         }
         readPower(&s)
+        readWiFi(&s)
+        if now.timeIntervalSince(topAt) > 3 { topAt = now; readTopApps() }
+        s.batteryCondition = Self.condition
+        if now.timeIntervalSince(Self.conditionAt) > 3600 { Self.conditionAt = now; Self.readCondition() }
         snap = s
+    }
+
+    private func readWiFi(_ s: inout StatsSnapshot) {
+        guard let i = CWWiFiClient.shared().interface() else { s.wifiOn = false; return }
+        s.wifiOn = i.powerOn()
+        let rssi = i.rssiValue()
+        s.wifiRSSI = rssi != 0 ? rssi : nil
+        let noise = i.noiseMeasurement()
+        s.wifiNoise = noise != 0 ? noise : nil
+        let rate = i.transmitRate()
+        s.wifiRate = rate > 0 ? rate : nil
+        s.wifiName = i.ssid()
+        if let ch = i.wlanChannel() {
+            s.wifiChannel = ch.channelNumber
+            s.wifiBand = switch ch.channelBand {
+                case .band2GHz: "2.4 GHz"
+                case .band5GHz: "5 GHz"
+                case .band6GHz: "6 GHz"
+                default: nil
+            }
+        } else { s.wifiChannel = nil; s.wifiBand = nil }
+    }
+
+    /// The battery "Condition" (Normal, Service Recommended, ...) only comes from System Information,
+    /// which takes about a second, so it is read in the background at most once an hour.
+    static var condition: String?
+    static var conditionAt = Date.distantPast
+    static func readCondition() {
+        DispatchQueue.global(qos: .utility).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            p.arguments = ["SPPowerDataType"]
+            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return }
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            let c = out.split(separator: "\n").first { $0.contains("Condition:") }
+                .map { $0.components(separatedBy: "Condition:")[1].trimmingCharacters(in: .whitespaces) }
+            DispatchQueue.main.async { condition = c }
+        }
+    }
+
+    /// `ps` sees every process (including system ones), sorted by CPU. Runs off the main thread every 3 s.
+    private func readTopApps() {
+        guard !topRunning else { return }
+        topRunning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/ps")
+            p.arguments = ["-Acro", "pcpu=,rss=,comm="]
+            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+            var apps: [TopApp]? = nil
+            if (try? p.run()) != nil {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                let me = ProcessInfo.processInfo.processName
+                apps = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line -> TopApp? in
+                    let f = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+                    guard f.count == 3, let c = Double(f[0]), let kb = UInt64(f[1]) else { return nil }
+                    let name = String(f[2])
+                    return name == "ps" || name == me ? nil : TopApp(name: name, cpu: c, mem: kb * 1024)
+                }.prefix(3).map { $0 }
+                if p.terminationStatus != 0 { apps = nil }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.topRunning = false
+                guard self.timer != nil else { return }
+                self.snap.topApps = apps ?? []
+                if apps == nil { self.snap.topApps = nil }
+            }
+        }
     }
 
     private func readCPU(_ s: inout StatsSnapshot) {
@@ -1416,6 +1546,7 @@ struct StatRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(title).font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.85))
+                        .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 6)
                     Text(value).font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundColor(tint ?? .white)
@@ -1463,13 +1594,16 @@ struct StatsPanel: View {
                     detail: "user \(Fmt.pct(s.cpuUser)) · system \(Fmt.pct(s.cpuSystem)) · load "
                         + (s.load.map { String(format: "%.2f", $0) } ?? "unavailable"),
                     fraction: s.cpu)
+            topAppsRow(s)
             memoryRow(s)
             StatRow(icon: "square.stack.3d.up", title: "GPU", value: Fmt.pct(s.gpu), fraction: s.gpu)
             diskRow(s)
             StatRow(icon: "network", title: "Network",
                     value: s.netIn == nil ? "measuring" : "↓ \(Fmt.rate(s.netIn))  ↑ \(Fmt.rate(s.netOut))",
                     detail: "IP \(s.ip ?? "unavailable")")
+            wifiRow(s)
             powerRow(s)
+            batteryHealthRow(s)
             heatRow(s)
         }
         .padding(.horizontal, 16)
@@ -1511,13 +1645,67 @@ struct StatsPanel: View {
         if let w = s.watts { parts.append(String(format: "%.1f W", w)) }
         if s.onAC, let a = s.adapterWatts { parts.append("\(a) W charger") }
         if let m = s.minutesLeft { parts.append(String(format: "%d:%02d %@", m / 60, m % 60, s.charging ? "to full" : "left")) }
-        parts.append("health \(s.health.map { "\($0)%" } ?? "unavailable")")
-        if let c = s.cycles { parts.append("\(c) cycles") }
         let icon = s.charging ? "battery.100.bolt" : b > 60 ? "battery.75" : b > 30 ? "battery.50" : "battery.25"
         return StatRow(icon: icon, title: "Battery", value: "\(b)% · \(source)",
                        detail: parts.joined(separator: " · "),
                        fraction: Double(b) / 100,
                        tint: b <= 20 && !s.onAC ? .red : Palette.green)
+    }
+
+    func topAppsRow(_ s: StatsSnapshot) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "list.number")
+                .font(.system(size: 13, weight: .medium)).foregroundColor(.white.opacity(0.7))
+                .frame(width: 18).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Top apps").font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.85))
+                    Spacer(minLength: 6)
+                    Text("CPU · memory").font(.system(size: 10)).foregroundColor(.white.opacity(0.5))
+                }
+                if let apps = s.topApps {
+                    ForEach(apps, id: \.self) { a in
+                        HStack(spacing: 6) {
+                            Text(a.name).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Text("\(Int(a.cpu.rounded()))%").foregroundColor(Fmt.level(min(a.cpu / 100, 1)))
+                            Text(Fmt.bytes(a.mem)).frame(width: 58, alignment: .trailing)
+                        }
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundColor(.white.opacity(0.7))
+                    }
+                } else {
+                    Text("unavailable").font(.system(size: 10)).foregroundColor(.white.opacity(0.5))
+                }
+            }
+        }
+    }
+
+    func wifiRow(_ s: StatsSnapshot) -> some View {
+        guard s.wifiOn else { return StatRow(icon: "wifi.slash", title: "Wi-Fi", value: "off") }
+        guard let rssi = s.wifiRSSI else {
+            return StatRow(icon: "wifi.exclamationmark", title: "Wi-Fi", value: "not connected")
+        }
+        let (word, tint): (String, Color) = rssi >= -60 ? ("strong", Palette.green) : rssi >= -70 ? ("good", Palette.green)
+            : rssi >= -80 ? ("weak", .orange) : ("very weak", .red)
+        var parts = ["\(rssi) dBm"]
+        if let n = s.wifiNoise { parts.append("noise \(n) dBm") }
+        if let r = s.wifiRate { parts.append("\(Int(r)) Mbps link") }
+        if let b = s.wifiBand { parts.append(b + (s.wifiChannel.map { " ch \($0)" } ?? "")) }
+        return StatRow(icon: "wifi", title: s.wifiName.map { "Wi-Fi · \($0)" } ?? "Wi-Fi · name unavailable",
+                       value: "signal \(word)", detail: parts.joined(separator: " · "),
+                       fraction: min(max(Double(rssi + 90) / 50, 0), 1), tint: tint)
+    }
+
+    func batteryHealthRow(_ s: StatsSnapshot) -> some View {
+        guard s.battery != nil else {
+            return StatRow(icon: "heart", title: "Battery health", value: "unavailable")
+        }
+        let tint: Color = (s.health ?? 100) >= 80 ? Palette.green : (s.health ?? 100) >= 70 ? .orange : .red
+        return StatRow(icon: "heart", title: "Battery health",
+                       value: s.health.map { "\($0)% of new" } ?? "unavailable",
+                       detail: "\(s.cycles.map { "\($0) cycles" } ?? "cycles unavailable") · condition \(s.batteryCondition ?? "unavailable")",
+                       fraction: s.health.map { Double(min($0, 100)) / 100 }, tint: tint)
     }
 
     func heatRow(_ s: StatsSnapshot) -> some View {
@@ -1549,7 +1737,7 @@ struct StatsSide: View {
             .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
             .contentShape(shape)
             .onTapGesture { SystemStats.openStatsApp(); state.onAction?() }
-            .onAppear { stats.start() }
+            .onAppear { stats.start(); LocationAsk.shared.askIfNeeded() }
             .onDisappear { stats.stop() }
             .offset(x: Layout.statsX(split: split), y: Layout.statsTop(notch))
     }
@@ -1562,6 +1750,303 @@ extension SystemStats {
             ?? ws.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") {
             ws.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
+    }
+}
+
+// MARK: - To do list (panel to the left of the files while the notch is open)
+
+/// One task line in TASKS.md: `- [ ] **Title** - Due: <when> | Do by: <when> | details`
+struct TodoItem: Identifiable, Equatable {
+    let id: Int            // line index in the file when it was read
+    let line: String       // the raw line, to check nothing changed before editing it
+    var done: Bool
+    var title: String
+    var due: String?
+    var doBy: String?
+    var details: String
+    var category = ""      // the "### Category" heading the task sits under ("" = not sorted yet)
+}
+
+/// Reads and writes ~/GitHub/ToDo/TASKS.md (override with DN_TODO_FILE). The file stays the source of truth,
+/// so Claude or a text editor can change it too; the panel reloads within a second when it changes.
+final class TodoStore: ObservableObject {
+    static let url = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DN_TODO_FILE"]
+                         ?? NSHomeDirectory() + "/GitHub/ToDo/TASKS.md")
+    @Published var items: [TodoItem] = []
+    @Published var error: String?
+    @Published var categories: [String] = []   // in file order
+    private var lines: [String] = []
+    private var mtime: Date?
+    private var timer: Timer?
+
+    func start() {
+        load()
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reloadIfChanged() }
+    }
+    func stop() { timer?.invalidate(); timer = nil }
+
+    private func modDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: Self.url.path))?[.modificationDate] as? Date
+    }
+    func reloadIfChanged() { if modDate() != mtime { load() } }
+
+    func load() {
+        guard let text = try? String(contentsOf: Self.url, encoding: .utf8) else {
+            error = "Can't read \(Self.url.path)"; items = []; lines = []; return
+        }
+        error = nil
+        mtime = modDate()
+        lines = text.components(separatedBy: "\n")
+        var cat = ""
+        var out: [TodoItem] = []
+        for (i, l) in lines.enumerated() {
+            let t = l.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("### ") { cat = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces); continue }
+            if t.hasPrefix("## ") || t.hasPrefix("# ") { cat = ""; continue }
+            if var item = Self.parse(l, i) { item.category = cat; out.append(item) }
+        }
+        items = out
+        categories = lines.compactMap { l -> String? in
+            let t = l.trimmingCharacters(in: .whitespaces)
+            return t.hasPrefix("### ") ? String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces) : nil
+        }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+    }
+
+    static func parse(_ raw: String, _ i: Int) -> TodoItem? {
+        let t = raw.trimmingCharacters(in: .whitespaces)
+        let open = t.hasPrefix("- [ ] "), closed = t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
+        guard open || closed else { return nil }
+        let rest = String(t.dropFirst(6))
+        var title = rest, tail = ""
+        if rest.hasPrefix("**"), let end = rest.range(of: "**", range: rest.index(rest.startIndex, offsetBy: 2)..<rest.endIndex) {
+            title = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])
+            tail = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if tail.hasPrefix("- ") { tail = String(tail.dropFirst(2)) }
+        }
+        var due: String?, doBy: String?, details: [String] = []
+        for part in tail.components(separatedBy: "|") {
+            let p = part.trimmingCharacters(in: .whitespaces)
+            if p.hasPrefix("Due:") { due = p.dropFirst(4).trimmingCharacters(in: .whitespaces) }
+            else if p.hasPrefix("Do by:") { doBy = p.dropFirst(6).trimmingCharacters(in: .whitespaces) }
+            else if !p.isEmpty { details.append(p) }
+        }
+        return TodoItem(id: i, line: raw, done: closed, title: title, due: due, doBy: doBy,
+                        details: details.joined(separator: " · "))
+    }
+
+    /// Re-read the file and find the item's current line, so an edit never lands on a line that changed.
+    private func currentIndex(of item: TodoItem) -> Int? {
+        load()
+        if item.id < lines.count, lines[item.id] == item.line { return item.id }
+        return lines.firstIndex(of: item.line)
+    }
+
+    private func save() {
+        do {
+            try lines.joined(separator: "\n").write(to: Self.url, atomically: true, encoding: .utf8)
+            log("todo: saved")
+        } catch {
+            self.error = "Couldn't save: \(error.localizedDescription)"
+            log("todo: save failed \(error)")
+        }
+        load()
+    }
+
+    func toggle(_ item: TodoItem) {
+        guard let i = currentIndex(of: item) else { return }
+        let l = lines[i]
+        if let r = l.range(of: "- [ ] ") { lines[i] = l.replacingCharacters(in: r, with: "- [x] ") }
+        else if let r = l.range(of: "- [x] ") ?? l.range(of: "- [X] ") { lines[i] = l.replacingCharacters(in: r, with: "- [ ] ") }
+        save()
+    }
+
+    func delete(_ item: TodoItem) {
+        guard let i = currentIndex(of: item) else { return }
+        lines.remove(at: i)
+        save()
+    }
+
+    /// New tasks go at the end of the "## To Do" section, in the list's format, with times left as TBD.
+    func add(_ title: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        load()
+        let newLine = "- [ ] **\(t)** - Due: TBD | Do by: TBD"
+        if let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "## to do" }) {
+            var at = header + 1
+            var i = header + 1
+            while i < lines.count, !lines[i].hasPrefix("## "), !lines[i].hasPrefix("### ") {
+                if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("- [") { at = i + 1 }
+                i += 1
+            }
+            lines.insert(newLine, at: at)
+        } else {
+            if lines.last == "" { lines.insert(newLine, at: lines.count - 1) } else { lines.append(newLine) }
+        }
+        save()
+    }
+
+    /// Move a task to the end of a "### category" section inside "## To Do" (section created if missing).
+    func move(_ item: TodoItem, to category: String) {
+        guard let from = currentIndex(of: item) else { return }
+        let line = lines.remove(at: from)
+        let isHeading = { (l: String) in l.trimmingCharacters(in: .whitespaces) == "### \(category)" }
+        if let h = lines.firstIndex(where: isHeading) {
+            var at = h + 1
+            while at < lines.count, lines[at].trimmingCharacters(in: .whitespaces).hasPrefix("- [") { at += 1 }
+            lines.insert(line, at: at)
+        } else {
+            let end = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "## done" }) ?? lines.count
+            var at = end
+            while at > 0, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
+            lines.insert(contentsOf: ["", "### \(category)", line], at: at)
+        }
+        save()
+    }
+
+    /// Delete every checked task (any section).
+    func clearDone() {
+        load()
+        let doneIdx = lines.indices.filter { Self.parse(lines[$0], $0)?.done == true }
+        guard !doneIdx.isEmpty else { return }
+        for i in doneIdx.reversed() { lines.remove(at: i) }
+        log("todo: cleared \(doneIdx.count) checked")
+        save()
+    }
+
+    /// Checked tasks only last for the day they were checked: on the first check after midnight
+    /// (or the first launch on a new day) they are deleted. Called every minute by the app.
+    static let dayKey = "todoCleanDay"
+    func clearDoneIfNewDay() {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        let today = f.string(from: Date())
+        let last = UserDefaults.standard.string(forKey: Self.dayKey)
+        UserDefaults.standard.set(today, forKey: Self.dayKey)
+        if let last, last != today { clearDone() }
+    }
+}
+
+struct TodoRow: View {
+    let item: TodoItem
+    @ObservedObject var store: TodoStore
+    var body: some View {
+        let when = [item.due.map { "Due \($0)" }, item.doBy.map { "Do by \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        HStack(alignment: .top, spacing: 9) {
+            Button { store.toggle(item) } label: {
+                Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
+            }
+            .buttonStyle(.plain)
+            .help(item.done ? "Mark as not done" : "Mark as done")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
+                    .strikethrough(item.done, color: Palette.todoDone.opacity(0.7))
+                    .lineLimit(2)
+                if !when.isEmpty {
+                    Text(when).font(.system(size: 10)).foregroundColor(.white.opacity(0.45)).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .help(item.details.isEmpty ? item.title : item.details)
+        .contextMenu {
+            Button(item.done ? "Mark as not done" : "Mark as done") { store.toggle(item) }
+            Menu("Move to") {
+                ForEach(store.categories.filter { $0 != item.category }, id: \.self) { c in
+                    Button(c) { store.move(item, to: c) }
+                }
+            }
+            Button("Delete", role: .destructive) { store.delete(item) }
+        }
+    }
+}
+
+struct TodoPanel: View {
+    @ObservedObject var store: TodoStore
+    @ObservedObject var state: NotchState
+    var body: some View {
+        let open = store.items.filter { !$0.done }, done = store.items.filter(\.done)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("To Do").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                Text("\(open.count)").font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.5))
+                Spacer()
+                Menu {
+                    Button("Clear checked items now") { store.clearDone() }
+                        .disabled(done.isEmpty)
+                    Button("Open TASKS.md") { NSWorkspace.shared.open(TodoStore.url) }
+                } label: {
+                    Image(systemName: "ellipsis").foregroundColor(.white.opacity(0.8))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            .frame(height: 22)
+
+            if let e = store.error {
+                Text(e).font(.system(size: 11)).foregroundColor(.orange)
+            }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 9) {
+                    if open.isEmpty && store.error == nil {
+                        Text("Nothing to do.").font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
+                    }
+                    let groups = ([""] + store.categories).filter { c in open.contains { $0.category == c } }
+                    ForEach(groups, id: \.self) { c in
+                        Text(c.isEmpty ? "Not sorted" : c)
+                            .font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.5))
+                            .padding(.top, 2)
+                        ForEach(open.filter { $0.category == c }) { TodoRow(item: $0, store: store) }
+                    }
+                    if !done.isEmpty {
+                        Text("Done today · clears at midnight").font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.35))
+                            .padding(.top, 4)
+                        ForEach(done) { TodoRow(item: $0, store: store) }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.5))
+                TextField("Add a task", text: $state.todoDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(.white)
+                    .onSubmit { store.add(state.todoDraft); state.todoDraft = "" }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.07)))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+}
+
+/// The to do panel, mirrored on the left: beside the single panel, or beside the left split panel.
+struct TodoSide: View {
+    let split: Bool
+    let notch: CGSize
+    @ObservedObject var store: TodoStore
+    @ObservedObject var state: NotchState
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        TodoPanel(store: store, state: state)
+            .frame(width: Layout.statsWidth, height: Layout.statsHeight, alignment: .top)
+            .background(shape.fill(Color.black))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .clipShape(shape)
+            .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+            .contentShape(shape)
+            .onTapGesture {}          // clicks on the panel itself do not dismiss the split view
+            .offset(x: -Layout.statsX(split: split), y: Layout.statsTop(notch))
     }
 }
 
@@ -1592,7 +2077,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = DownloadsModel()
     let state = NotchState()
     let stats = SystemStats()
+    let todos = TodoStore()
     var statsRect: NSRect = .zero     // stats panel beside the single view, in screen coordinates
+    var todoRect: NSRect = .zero      // to do panel (left) beside the single view, in screen coordinates
     var panel: NotchPanel!
     var timer: Timer?
     var notchRect: NSRect = .zero
@@ -1621,11 +2108,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onTrashDrop = { [weak self] icon in self?.crumple(icon) }
         Sound.warmUp()
         buildPanel()
+        todos.start()                                // live all the time: the top bar shows the counts
+        todos.clearDoneIfNewDay()                    // checked tasks are deleted once the day is over
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.todos.clearDoneIfNewDay() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
+            if self.panel.firstResponder is NSTextView { return e }               // typing in "Add a task"
             if e.keyCode == 49, self.togglePreview() { return nil }                // Space: Quick Look
             if e.keyCode == 53 {                                                  // Esc
                 if self.previewVisible { QLPreviewPanel.shared().orderOut(nil); return nil }
@@ -1709,6 +2200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statsRect = NSRect(x: screen.frame.midX + Layout.statsX(split: false) - Layout.statsWidth / 2,
                            y: screen.frame.maxY - Layout.statsTop(notch) - Layout.statsHeight,
                            width: Layout.statsWidth, height: Layout.statsHeight).insetBy(dx: -12, dy: -12)
+        todoRect = NSRect(x: screen.frame.midX - Layout.statsX(split: false) - Layout.statsWidth / 2,
+                          y: screen.frame.maxY - Layout.statsTop(notch) - Layout.statsHeight,
+                          width: Layout.statsWidth, height: Layout.statsHeight).insetBy(dx: -12, dy: -12)
 
         let p = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
@@ -1719,7 +2213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.hasShadow = false
         p.isMovable = false
         p.ignoresMouseEvents = true
-        p.contentView = NSHostingView(rootView: NotchView(model: model, state: state, stats: stats, notch: notch))
+        p.contentView = NSHostingView(rootView: NotchView(model: model, state: state, stats: stats, todos: todos, notch: notch))
         p.setFrame(frame, display: true)
         p.orderFrontRegardless()
         panel = p
@@ -1777,9 +2271,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // Stay open while the pointer is over the panel or a button is held (e.g. dragging a file out).
-        // The stats panel and the gap between it and the files count as "over the panel" too.
+        // The side panels and the gaps between them and the files count as "over the panel" too.
         let over = expandedRect.contains(mouse)
             || (state.showStats && statsRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
+            || (state.showTodos && todoRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
         if over || NSEvent.pressedMouseButtons != 0 {
             outsideSince = nil
         } else if let since = outsideSince {
