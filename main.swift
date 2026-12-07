@@ -5,6 +5,7 @@ import Quartz
 import CoreWLAN
 import CoreLocation
 import Carbon.HIToolbox
+import AVFoundation
 
 // MARK: - Log (~/Library/Logs/DownloadsNotch.log)
 
@@ -232,13 +233,7 @@ final class DownloadsModel: ObservableObject {
     func importFile(_ url: URL) {
         let src = (url as NSURL).filePathURL ?? url
         guard !isInFolder(src) else { return }
-        let base = src.deletingPathExtension().lastPathComponent, ext = src.pathExtension
-        var dest = folder.appendingPathComponent(src.lastPathComponent)
-        var n = 2
-        while FileManager.default.fileExists(atPath: dest.path) {
-            dest = folder.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-            n += 1
-        }
+        let dest = Self.freeURL(in: folder, for: src.lastPathComponent)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try FileManager.default.copyItem(at: src, to: dest); log("saved \(src.path) -> \(dest.lastPathComponent)")
@@ -275,6 +270,670 @@ final class DownloadsModel: ObservableObject {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([item.url as NSURL])
+    }
+
+    /// A free name in `dir`: "name", then "name 2", "name 3"... before the extension. Nothing is overwritten.
+    static func freeURL(in dir: URL, for name: String) -> URL {
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var dest = dir.appendingPathComponent(name)
+        var n = 2
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+            n += 1
+        }
+        return dest
+    }
+
+    // MARK: Zip archives
+
+    @Published var converting: [URL: ConvertKind] = [:]  // files being converted right now, and into what
+    @Published var convertFailed: [URL: String] = [:]    // files whose conversion just failed, with a short reason
+    /// Called on the main thread when a conversion ends, before the list reloads (drives the animation).
+    var onConverted: ((_ src: URL, _ kind: ConvertKind, _ result: Result<Converter.Made, Error>, _ placed: [URL]) -> Void)?
+
+    @Published var extracting: Set<URL> = []             // zips being unpacked right now
+    @Published var extractFailed: [URL: String] = [:]    // zips that just failed, with a short reason
+    /// Called on the main thread right after a zip unpacked, before the list reloads (drives the animation).
+    var onExtracted: ((_ zip: URL, _ placed: [URL], _ clean: Bool) -> Void)?
+
+    enum ExtractMode { case folder, clean }
+
+    enum ExtractError: Error {
+        case tool(String), empty, move(String)
+        var short: String {
+            switch self {
+            case .tool: return "Couldn't unzip"
+            case .empty: return "Zip is empty"
+            case .move: return "Couldn't move files"
+            }
+        }
+    }
+
+    static func isZip(_ item: DownloadItem) -> Bool {
+        !item.isFolder && !item.isPartial && item.url.pathExtension.lowercased() == "zip"
+    }
+
+    /// Unzip a zip sitting in Downloads.
+    /// `.folder` keeps the zip and puts what was inside in one folder: the zip's own top folder if it has
+    /// exactly one, else a new folder named after the zip.
+    /// `.clean` puts the files themselves in Downloads (wrapper folders dropped) and moves the zip to the Trash.
+    /// Cmd+Z undoes either one.
+    func extract(_ item: DownloadItem, mode: ExtractMode) {
+        let zip = item.url
+        guard Self.isZip(item), isInFolder(zip), !extracting.contains(zip) else { return }
+        extracting.insert(zip)
+        extractFailed[zip] = nil
+        let dest = folder
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try Self.unpack(zip, into: dest, mode: mode) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.extracting.remove(zip)
+                switch result {
+                case .failure(let err):
+                    log("unzip failed \(zip.lastPathComponent): \(err)")
+                    self.extractFailed[zip] = (err as? ExtractError)?.short ?? "Couldn't unzip"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.extractFailed[zip] = nil }
+                case .success(let placed):
+                    log("unzip \(mode == .clean ? "clean" : "folder") \(zip.lastPathComponent) -> \(placed.map(\.lastPathComponent))")
+                    self.onExtracted?(zip, placed, mode == .clean)
+                    if mode == .clean {
+                        NSWorkspace.shared.recycle([zip]) { [weak self] done, err in
+                            if let err { log("unzip: kept \(zip.lastPathComponent), trash failed: \(err)") }
+                            UndoStack.shared.push("extract & clean \(zip.lastPathComponent)") { [weak self] in
+                                defer { self?.reload() }
+                                return Self.undoExtract(placed: placed, zipMoved: done)
+                            }
+                            self?.reload()
+                        }
+                    } else {
+                        UndoStack.shared.push("unzip \(zip.lastPathComponent)") { [weak self] in
+                            defer { self?.reload() }
+                            return Self.undoExtract(placed: placed, zipMoved: [:])
+                        }
+                    }
+                }
+                self.reload()
+            }
+        }
+    }
+
+    /// Undo for an extract: what it put in Downloads goes to the Trash and a trashed zip comes back.
+    static func undoExtract(placed: [URL], zipMoved: [URL: URL]) -> Bool {
+        let still = placed.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let back = untrash(zipMoved)
+        if !still.isEmpty { NSWorkspace.shared.recycle(still) { _, _ in } }
+        return back || !still.isEmpty
+    }
+
+    /// Unpack into a private temp folder, tidy it, then move the result into `dest`. Returns what landed in `dest`.
+    /// ditto keeps every entry inside the temp folder (it neutralises ../ paths and refuses to write through
+    /// symlinks), and nothing reaches Downloads until the whole zip unpacked cleanly.
+    static func unpack(_ zip: URL, into dest: URL, mode: ExtractMode) throws -> [URL] {
+        let fm = FileManager.default
+        let tmp = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dest, create: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let raw = tmp.appendingPathComponent("raw")
+
+        /// Runs ditto into a fresh `raw`; returns nil on success, else its error text.
+        func ditto(_ extra: [String]) throws -> String? {
+            try? fm.removeItem(at: raw)
+            try fm.createDirectory(at: raw, withIntermediateDirectories: false)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            p.arguments = ["-x", "-k"] + extra + [zip.path, raw.path]
+            let errPipe = Pipe()
+            p.standardError = errPipe
+            p.standardOutput = FileHandle.nullDevice
+            try p.run()
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            return p.terminationStatus == 0 ? nil : err.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // First pass keeps Mac metadata. Zips with broken __MACOSX entries make that fail, so retry
+        // treating them as plain files (removeJunk drops them). That mode skips the quarantine flag,
+        // so copy it over from the zip by hand and Gatekeeper still checks anything that came from the web.
+        if let first = try ditto([]) {
+            if let second = try ditto(["--norsrc"]) {
+                throw ExtractError.tool(first + " / without metadata: " + second)
+            }
+            copyQuarantine(from: zip, into: raw)
+        }
+        removeJunk(in: raw)
+
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+        func children(_ dir: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? [])
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        }
+        func isPlainFolder(_ u: URL) -> Bool {
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            return v?.isDirectory == true && v?.isPackage != true && v?.isSymbolicLink != true
+        }
+
+        var top = children(raw)
+        guard !top.isEmpty else { throw ExtractError.empty }
+        var toMove: [URL]
+        switch mode {
+        case .folder:
+            if top.count == 1, isPlainFolder(top[0]) {
+                toMove = top
+            } else {
+                let base = zip.deletingPathExtension().lastPathComponent
+                let wrapParent = tmp.appendingPathComponent("wrap")
+                try fm.createDirectory(at: wrapParent, withIntermediateDirectories: false)
+                let wrap = wrapParent.appendingPathComponent(base.isEmpty ? "Archive" : base)
+                try fm.moveItem(at: raw, to: wrap)
+                toMove = [wrap]
+            }
+        case .clean:
+            while top.count == 1, isPlainFolder(top[0]) { top = children(top[0]) }   // drop wrapper folders
+            guard !top.isEmpty else { throw ExtractError.empty }
+            toMove = top
+        }
+
+        var placed: [URL] = []
+        for src in toMove {
+            let to = freeURL(in: dest, for: src.lastPathComponent)
+            do { try fm.moveItem(at: src, to: to); placed.append(to) }
+            catch {
+                log("unzip: placed \(placed.map(\.lastPathComponent)) before failing on \(src.lastPathComponent)")
+                throw ExtractError.move("\(error)")
+            }
+        }
+        return placed
+    }
+
+    /// Put the zip's "downloaded from the internet" flag on everything extracted into `dir`.
+    static func copyQuarantine(from zip: URL, into dir: URL) {
+        let name = "com.apple.quarantine"
+        let size = getxattr(zip.path, name, nil, 0, 0, 0)
+        guard size > 0 else { return }
+        var value = [UInt8](repeating: 0, count: size)
+        guard getxattr(zip.path, name, &value, size, 0, 0) == size,
+              let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil) else { return }
+        for case let u as URL in e { _ = setxattr(u.path, name, value, size, 0, XATTR_NOFOLLOW) }
+    }
+
+    /// Mac zip leftovers that nobody wants: __MACOSX folders, ._ resource files, .DS_Store.
+    static func removeJunk(in dir: URL) {
+        guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil) else { return }
+        var junk: [URL] = []
+        for case let u as URL in e {
+            let n = u.lastPathComponent
+            if n == "__MACOSX" || n == ".DS_Store" || n.hasPrefix("._") { junk.append(u); e.skipDescendants() }
+        }
+        for u in junk { try? FileManager.default.removeItem(at: u) }
+    }
+}
+
+// MARK: - File converter (card below the files in the open notch)
+
+enum ConvertKind: String, CaseIterable, Identifiable {
+    case pdf, jpg, png, smaller
+    var id: String { rawValue }
+    var title: String { self == .smaller ? "Smaller" : rawValue.uppercased() }
+    var symbol: String {
+        switch self {
+        case .pdf: return "doc.richtext"
+        case .jpg: return "photo"
+        case .png: return "square.on.square.dashed"
+        case .smaller: return "arrow.down.right.and.arrow.up.left"
+        }
+    }
+    var tint: Color {
+        switch self {
+        case .pdf: return Palette.todoOpen
+        case .jpg: return Palette.gold
+        case .png: return Palette.cyan
+        case .smaller: return Palette.violet
+        }
+    }
+    var help: String {
+        switch self {
+        case .pdf: return "Drop a picture or a document to turn it into a PDF"
+        case .jpg: return "Drop a picture (HEIC, PNG...) or a PDF to turn it into JPG"
+        case .png: return "Drop a picture or a PDF to turn it into PNG"
+        case .smaller: return "Drop any file to shrink it: photos, PDFs and videos get lighter, anything else is zipped"
+        }
+    }
+}
+
+extension DownloadsModel {
+    /// Convert a file sitting in Downloads. The new file lands in Downloads and the original goes to the Trash
+    /// (Cmd+Z puts it back). "Smaller" changes nothing unless the result is clearly smaller.
+    func convert(_ dropped: URL, to kind: ConvertKind) {
+        let url = items.first { $0.url.standardizedFileURL == dropped.standardizedFileURL }?.url ?? dropped
+        guard isInFolder(url), converting[url] == nil, Converter.supports(url, kind) else {
+            log("convert: skipped \(dropped.lastPathComponent) -> \(kind.rawValue)"); return
+        }
+        converting[url] = kind
+        convertFailed[url] = nil
+        let folder = self.folder
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            let tmp = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: folder, create: true)
+            let result: Result<Converter.Made, Error> = Result {
+                guard let tmp else { throw Converter.Failure.write }
+                return try Converter.make(url, kind, in: tmp)
+            }
+            DispatchQueue.main.async {
+                defer { if let tmp { try? fm.removeItem(at: tmp) } }
+                guard let self else { return }
+                self.converting[url] = nil
+                var placed: [URL] = []
+                switch result {
+                case .failure(let err):
+                    log("convert \(kind.rawValue) \(url.lastPathComponent): \(err)")
+                    self.convertFailed[url] = (err as? Converter.Failure)?.short ?? "Couldn't convert"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.convertFailed[url] = nil }
+                case .success(let made):
+                    // The original goes to the Trash first, so the new file can take its name.
+                    var moved: [URL: URL] = [:]
+                    var inTrash: NSURL?
+                    do { try fm.trashItem(at: url, resultingItemURL: &inTrash); if let t = inTrash as URL? { moved[url] = t } }
+                    catch { log("convert: kept \(url.lastPathComponent), trash failed: \(error)") }
+                    for f in made.files {
+                        let to = Self.freeURL(in: folder, for: f.lastPathComponent)
+                        do { try fm.moveItem(at: f, to: to); placed.append(to) }
+                        catch { log("convert: could not place \(f.lastPathComponent): \(error)") }
+                    }
+                    guard !placed.isEmpty else {           // nothing landed: put the original back
+                        _ = untrash(moved)
+                        self.convertFailed[url] = "Couldn't convert"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.convertFailed[url] = nil }
+                        break
+                    }
+                    log("convert \(kind.rawValue) \(url.lastPathComponent) -> \(placed.map(\.lastPathComponent)) \(made.chip)")
+                    UndoStack.shared.push("convert \(url.lastPathComponent)") { [weak self] in
+                        defer { self?.reload() }
+                        return Self.undoConvert(placed: placed, original: moved)
+                    }
+                }
+                self.onConverted?(url, kind, result, placed)
+                self.reload()
+            }
+        }
+    }
+
+    /// Undo for a conversion: the new file goes to the Trash (right away, so its name is free) and the original comes back.
+    static func undoConvert(placed: [URL], original: [URL: URL]) -> Bool {
+        var any = false
+        for p in placed where FileManager.default.fileExists(atPath: p.path) {
+            if (try? FileManager.default.trashItem(at: p, resultingItemURL: nil)) != nil { any = true }
+        }
+        return untrash(original) || any
+    }
+}
+
+/// The conversions themselves. Everything is written into a private temp folder first; nothing reaches
+/// Downloads unless it worked.
+enum Converter {
+    enum Source { case image, pdf, document, media, folder, other }
+    enum Failure: Error {
+        case unreadable, locked, tooManyPages(Int), noGain, tool(String), write
+        var short: String {
+            switch self {
+            case .unreadable: return "Couldn't read this file"
+            case .locked: return "PDF is password locked"
+            case .tooManyPages(let n): return "Too many pages (\(n))"
+            case .noGain: return "Already as small as it gets"
+            case .tool, .write: return "Couldn't convert"
+            }
+        }
+    }
+    /// What a conversion made (still in the temp folder), and the label that rides along with it ("JPG", "-64%").
+    struct Made { var files: [URL]; var chip: String }
+
+    static let maxPages = 30
+    static let archiveExts: Set<String> = ["zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "sit", "sitx", "zst",
+                                           "lz", "lzma", "jar", "ipa", "apk", "xip", "pkg", "mpkg"]
+    static let lossyAudioExts: Set<String> = ["mp3", "m4a", "aac", "ogg", "opus"]
+    static let docTypes: [UTType] = ([.rtf, .rtfd, .flatRTFD, .plainText,
+                                      UTType("org.openxmlformats.wordprocessingml.document"),
+                                      UTType("com.microsoft.word.doc"),
+                                      UTType("org.oasis-open.opendocument.text")] as [UTType?]).compactMap { $0 }
+    static let readableImages = Set((CGImageSourceCopyTypeIdentifiers() as? [String]) ?? [])
+
+    static func type(of url: URL) -> UTType? {
+        (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType ?? UTType(filenameExtension: url.pathExtension)
+    }
+
+    static func source(_ url: URL) -> Source {
+        let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey])
+        if let t = v?.contentType ?? UTType(filenameExtension: url.pathExtension) {
+            if t.conforms(to: .pdf) { return .pdf }
+            if t.conforms(to: .image) { return readableImages.contains(t.identifier) ? .image : .other }
+            if docTypes.contains(where: { t.conforms(to: $0) }) { return .document }
+            if t.conforms(to: .audiovisualContent) { return .media }
+        }
+        return v?.isDirectory == true ? .folder : .other
+    }
+
+    static func supports(_ url: URL, _ kind: ConvertKind) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !DownloadsModel.partialExts.contains(ext) else { return false }
+        let s = source(url), t = type(of: url)
+        switch kind {
+        case .pdf: return s == .image || s == .document
+        case .jpg: return s == .pdf || (s == .image && t?.conforms(to: .jpeg) != true)
+        case .png: return s == .pdf || (s == .image && t?.conforms(to: .png) != true)
+        case .smaller: return !archiveExts.contains(ext) && !lossyAudioExts.contains(ext)
+        }
+    }
+
+    static func make(_ src: URL, _ kind: ConvertKind, in tmp: URL) throws -> Made {
+        let base = src.deletingPathExtension().lastPathComponent
+        switch (kind, source(src)) {
+        case (.pdf, .image):
+            let out = tmp.appendingPathComponent(base + ".pdf")
+            try imageToPDF(src, out)
+            return Made(files: [out], chip: "PDF")
+        case (.pdf, .document):
+            let out = tmp.appendingPathComponent(base + ".pdf")
+            try documentToPDF(src, out)
+            return Made(files: [out], chip: "PDF")
+        case (.jpg, .image), (.png, .image):
+            let out = tmp.appendingPathComponent(base + "." + kind.rawValue)
+            let (img, meta) = try readImage(src, maxPixel: nil)
+            try write(img, to: out, type: kind == .jpg ? .jpeg : .png, quality: 0.9, meta: meta)
+            return Made(files: [out], chip: kind.title)
+        case (.jpg, .pdf), (.png, .pdf):
+            let files = try pdfToImages(src, base: base, type: kind == .jpg ? .jpeg : .png, ext: kind.rawValue, in: tmp)
+            return Made(files: files, chip: kind.title)
+        case (.smaller, let s):
+            return try shrink(src, s, base: base, in: tmp)
+        default:
+            throw Failure.unreadable
+        }
+    }
+
+    // MARK: Pictures
+
+    /// Reads a picture upright (its EXIF rotation applied), scaled down so the long side is at most `maxPixel`.
+    /// Also returns the photo details worth keeping (camera, date, place), minus the old size and rotation.
+    static func readImage(_ url: URL, maxPixel: Int?) throws -> (CGImage, [CFString: Any]) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0 else {
+            throw Failure.unreadable
+        }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] ?? [:]
+        let w = props[kCGImagePropertyPixelWidth] as? Int ?? 0, h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let long = max(w, h) > 0 ? max(w, h) : 16384
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                     kCGImageSourceCreateThumbnailWithTransform: true,
+                                     kCGImageSourceShouldCacheImmediately: true,
+                                     kCGImageSourceThumbnailMaxPixelSize: min(long, maxPixel ?? long)]
+        guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { throw Failure.unreadable }
+        var meta: [CFString: Any] = [:]
+        if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = nil
+            exif[kCGImagePropertyExifPixelYDimension] = nil
+            meta[kCGImagePropertyExifDictionary] = exif
+        }
+        for k in [kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary] { if let d = props[k] { meta[k] = d } }
+        if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            meta[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        meta[kCGImagePropertyOrientation] = 1
+        return (img, meta)
+    }
+
+    static func hasAlphaChannel(_ img: CGImage) -> Bool {
+        switch img.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: return true
+        }
+    }
+
+    /// True if any pixel is see-through. Many pictures carry an alpha channel that is fully opaque.
+    static func isTransparent(_ img: CGImage) -> Bool {
+        guard hasAlphaChannel(img) else { return false }
+        let w = img.width, h = img.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = ctx.data else { return true }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let px = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        var i = 3
+        while i < w * h * 4 { if px[i] < 255 { return true }; i += 4 }
+        return false
+    }
+
+    /// JPG has no transparency: see-through parts go white (not black).
+    static func flatten(_ img: CGImage) -> CGImage {
+        guard hasAlphaChannel(img) else { return img }
+        let space = img.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let rect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+        guard let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return img }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(rect)
+        ctx.draw(img, in: rect)
+        return ctx.makeImage() ?? img
+    }
+
+    static func write(_ img: CGImage, to url: URL, type: UTType, quality: Double?, meta: [CFString: Any]) throws {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
+            throw Failure.write
+        }
+        var p = meta
+        if let quality { p[kCGImageDestinationLossyCompressionQuality] = quality }
+        CGImageDestinationAddImage(dest, type == .jpeg ? flatten(img) : img, p as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw Failure.write }
+    }
+
+    static func jpegData(_ img: CGImage, quality: Double) -> Data? {
+        let d = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(d, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, flatten(img), [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? d as Data : nil
+    }
+
+    /// One page, sized like a sheet of Letter paper turned to match the picture. Photos go in as JPG so the
+    /// PDF stays small; screenshots and graphics stay sharp (lossless).
+    static func imageToPDF(_ src: URL, _ out: URL) throws {
+        let (img, _) = try readImage(src, maxPixel: nil)
+        var art = img
+        if let t = type(of: src), t.conforms(to: .jpeg) || t.conforms(to: .heic) || t.conforms(to: .heif),
+           let data = jpegData(img, quality: 0.85), let provider = CGDataProvider(data: data as CFData),
+           let jpg = CGImage(jpegDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+            art = jpg
+        }
+        let w = CGFloat(img.width), h = CGFloat(img.height)
+        let (pw, ph): (CGFloat, CGFloat) = h >= w ? (612, 792) : (792, 612)
+        let s = min(pw / w, ph / h)
+        var box = CGRect(x: 0, y: 0, width: (w * s).rounded(), height: (h * s).rounded())
+        guard let ctx = CGContext(out as CFURL, mediaBox: &box, nil) else { throw Failure.write }
+        ctx.beginPDFPage(nil)
+        ctx.interpolationQuality = .high
+        ctx.draw(art, in: box)
+        ctx.endPDFPage()
+        ctx.closePDF()
+    }
+
+    /// Each page becomes a picture at 144 dpi. One page: one picture. More: a folder named after the PDF.
+    static func pdfToImages(_ src: URL, base: String, type: UTType, ext: String, in tmp: URL) throws -> [URL] {
+        guard let doc = PDFDocument(url: src) else { throw Failure.unreadable }
+        if doc.isLocked { throw Failure.locked }
+        let n = doc.pageCount
+        guard n > 0 else { throw Failure.unreadable }
+        guard n <= maxPages else { throw Failure.tooManyPages(n) }
+        var dir = tmp
+        if n > 1 {
+            dir = tmp.appendingPathComponent(base)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        }
+        let scale: CGFloat = 2
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        for i in 0..<n {
+            guard let page = doc.page(at: i) else { continue }
+            let b = page.bounds(for: .cropBox)
+            let turned = page.rotation % 180 != 0
+            let size = CGSize(width: ((turned ? b.height : b.width) * scale).rounded(),
+                              height: ((turned ? b.width : b.height) * scale).rounded())
+            guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { throw Failure.write }
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(CGRect(origin: .zero, size: size))
+            ctx.scaleBy(x: scale, y: scale)
+            page.draw(with: .cropBox, to: ctx)
+            guard let img = ctx.makeImage() else { throw Failure.write }
+            let name = n == 1 ? "\(base).\(ext)" : "\(base) page \(i + 1).\(ext)"
+            try write(img, to: dir.appendingPathComponent(name), type: type, quality: 0.9, meta: [:])
+        }
+        return [n == 1 ? dir.appendingPathComponent("\(base).\(ext)") : dir]
+    }
+
+    // MARK: Documents
+
+    /// Word, RTF and text files, laid out on Letter pages with 0.75 inch margins. AppKit text layout runs on
+    /// the main thread.
+    static func documentToPDF(_ src: URL, _ out: URL) throws {
+        var failure: Error?
+        let work = {
+            do {
+                let text: NSAttributedString
+                if let t = type(of: src), t.conforms(to: .plainText) {
+                    var enc = String.Encoding.utf8
+                    let s = try String(contentsOf: src, usedEncoding: &enc)
+                    text = NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: 11),
+                                                                     .foregroundColor: NSColor.black])
+                } else {
+                    text = try NSAttributedString(url: src, options: [:], documentAttributes: nil)
+                }
+                try printPDF(text, to: out)
+            } catch { failure = error }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+        if let failure { throw failure }
+        guard FileManager.default.fileExists(atPath: out.path) else { throw Failure.write }
+    }
+
+    static func printPDF(_ text: NSAttributedString, to out: URL) throws {
+        let paper = NSSize(width: 612, height: 792), margin: CGFloat = 54
+        let info = NSPrintInfo(dictionary: [.jobSavingURL: out])
+        info.jobDisposition = .save
+        info.paperSize = paper
+        info.topMargin = margin; info.bottomMargin = margin
+        info.leftMargin = margin; info.rightMargin = margin
+        info.horizontalPagination = .fit
+        info.verticalPagination = .automatic
+        info.isHorizontallyCentered = false
+        info.isVerticallyCentered = false
+        let width = paper.width - margin * 2
+        let view = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        view.appearance = NSAppearance(named: .aqua)        // black text, whatever the system look
+        view.drawsBackground = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.isVerticallyResizable = true
+        view.textStorage?.setAttributedString(text)
+        if let lm = view.layoutManager, let tc = view.textContainer {
+            lm.ensureLayout(for: tc)
+            view.setFrameSize(NSSize(width: width, height: max(10, ceil(lm.usedRect(for: tc).height))))
+        }
+        let op = NSPrintOperation(view: view, printInfo: info)
+        op.showsPrintPanel = false
+        op.showsProgressPanel = false
+        guard op.run() else { throw Failure.write }
+    }
+
+    // MARK: Smaller
+
+    static func size(of url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .totalFileSizeKey]
+        let v = try? url.resourceValues(forKeys: keys)
+        if v?.isDirectory != true { return Int64(v?.totalFileSize ?? v?.fileSize ?? 0) }
+        var total: Int64 = 0
+        let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys))
+        while let u = e?.nextObject() as? URL {
+            let uv = try? u.resourceValues(forKeys: keys)
+            total += Int64(uv?.totalFileSize ?? uv?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Photos: re-saved lighter (at most 4096 px on the long side). PNGs and other pictures with nothing
+    /// see-through become JPG. PDFs: their pictures re-compressed for screen. Videos: HEVC 1080p. Audio: AAC.
+    /// Anything else (folders too) is zipped. Kept only if clearly smaller, except folders, which always zip.
+    static func shrink(_ src: URL, _ s: Source, base: String, in tmp: URL) throws -> Made {
+        let before = size(of: src)
+        var out: URL
+        switch s {
+        case .image:
+            let t = type(of: src)
+            let (img, meta) = try readImage(src, maxPixel: 4096)
+            if t?.conforms(to: .jpeg) == true {
+                out = tmp.appendingPathComponent(src.lastPathComponent)
+                try write(img, to: out, type: .jpeg, quality: 0.7, meta: meta)
+            } else if let t, t.conforms(to: .heic) || t.conforms(to: .heif) {
+                out = tmp.appendingPathComponent(src.lastPathComponent)
+                try write(img, to: out, type: t, quality: 0.6, meta: meta)
+            } else if isTransparent(img) {
+                let (small, m) = try readImage(src, maxPixel: 2560)
+                out = tmp.appendingPathComponent(base + ".png")
+                try write(small, to: out, type: .png, quality: nil, meta: m)
+            } else {
+                out = tmp.appendingPathComponent(base + ".jpg")
+                try write(img, to: out, type: .jpeg, quality: 0.75, meta: meta)
+            }
+        case .pdf:
+            guard let doc = PDFDocument(url: src) else { throw Failure.unreadable }
+            if doc.isLocked { throw Failure.locked }
+            out = tmp.appendingPathComponent(src.lastPathComponent)
+            guard doc.write(to: out, withOptions: [.saveImagesAsJPEGOption: true, .optimizeImagesForScreenOption: true])
+            else { throw Failure.write }
+        case .media:
+            out = try exportMedia(src, base: base, in: tmp)
+        default:
+            out = tmp.appendingPathComponent(src.lastPathComponent + ".zip")
+            try zip(src, to: out)
+        }
+        let after = size(of: out)
+        if s != .folder {
+            guard before > 0, after > 0, Double(after) <= Double(before) * 0.92 else { throw Failure.noGain }
+        }
+        let saved = before > 0 ? Int(((1 - Double(after) / Double(before)) * 100).rounded()) : 0
+        return Made(files: [out], chip: saved > 0 ? "−\(saved)%" : "ZIP")
+    }
+
+    static func zip(_ src: URL, to out: URL) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", src.path, out.path]
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        p.standardOutput = FileHandle.nullDevice
+        try p.run()
+        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw Failure.tool(err) }
+    }
+
+    final class Box: @unchecked Sendable { var result: Result<URL, Error> = .failure(Failure.unreadable) }
+
+    /// Video to HEVC 1080p (.mp4), audio to AAC (.m4a). Waits for the export (this runs off the main thread).
+    static func exportMedia(_ src: URL, base: String, in tmp: URL) throws -> URL {
+        guard #available(macOS 15, *) else { throw Failure.unreadable }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        Task.detached {
+            do {
+                let asset = AVURLAsset(url: src)
+                let video = try await !asset.loadTracks(withMediaType: .video).isEmpty
+                let out = tmp.appendingPathComponent(base + (video ? ".mp4" : ".m4a"))
+                guard let session = AVAssetExportSession(asset: asset, presetName: video ? AVAssetExportPresetHEVC1920x1080
+                                                                                         : AVAssetExportPresetAppleM4A)
+                else { throw Failure.unreadable }
+                try await session.export(to: out, as: video ? .mp4 : .m4a)
+                box.result = .success(out)
+            } catch { box.result = .failure(error) }
+            done.signal()
+        }
+        done.wait()
+        return try box.result.get()
     }
 }
 
@@ -314,6 +973,19 @@ final class NotchState: ObservableObject {
     @Published var editDoBy = Date()
     @Published var editDueSet = true
     @Published var editDoBySet = true
+    @Published var hoveredZipButton: String?    // which Unzip / Extract & Clean button the pointer is on
+    @Published var unzipFx: [UnzipFx] = []      // unzip effects playing
+    @Published var unzipHidden: Set<URL> = []   // tiles hidden until their file lands (and the zip while it rips)
+    // File converter
+    @Published var showConverter: Bool = UserDefaults.standard.object(forKey: "converter") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showConverter, forKey: "converter") }
+    }
+    @Published var convertTarget: ConvertKind?      // the format well a file is held over
+    @Published var dragKinds: Set<ConvertKind>?     // while a tile is dragged: what it can become (nil: no drag)
+    @Published var convertFx: [ConvertFx] = []      // converted files flying back to their tiles
+    @Published var convertHidden: Set<URL> = []     // new tiles hidden until their file lands
+    @Published var convertNote: ConvertNote?        // last result, shown under the wells
+    var wellFrames: [ConvertKind: CGRect] = [:]     // where each well is, in the "notch" space
     var onTrashDrop: ((NSImage) -> Void)?
     var onAction: (() -> Void)?       // a file was opened or revealed
     var onDismiss: (() -> Void)?      // clicked empty space around the split panels
@@ -322,7 +994,7 @@ final class NotchState: ObservableObject {
 enum Layout {
     static let perPanel = 6
     static let columns = 3
-    static let tileHeight: CGFloat = 104
+    static let tileHeight: CGFloat = 116                     // icon, name (up to 2 lines), type and size, last opened
     static let spacing: CGFloat = 6
     static let gridHeight = tileHeight * 2 + spacing          // two rows of tiles
 
@@ -345,6 +1017,9 @@ enum Layout {
     static let dropCard = CGSize(width: 460, height: 132)     // drop-to-save box below the panels
     static let trashSize: CGFloat = 46
     static let trashGap: CGFloat = 10                         // space above the trash bubble
+    // File converter: below the files, between the to do side and the trash bubble.
+    static let converterSize = CGSize(width: 224, height: 126)
+    static let converterX: CGFloat = -(trashSize / 2 + 22 + converterSize.width / 2)   // center, from the screen's center
 
     // System stats panel, to the right of the files.
     static var statsWidth: CGFloat = 300                      // shrunk in buildPanel on narrow screens
@@ -406,9 +1081,43 @@ struct TrashFx: Identifiable, Equatable {
     static func == (a: TrashFx, b: TrashFx) -> Bool { a.id == b.id && a.phase == b.phase }
 }
 
+/// Unzip effect: a zipper runs down the zip, it rips open with a flash, and the files inside fly out on
+/// glowing arcs to their new tiles. Extract & Clean: the empty shell falls apart. Unzip: it zips back up
+/// and glides to its new spot. Times are seconds from `start`.
+struct UnzipFx: Identifiable {
+    struct Flyer: Identifiable {
+        let id = UUID()
+        let url: URL
+        let icon: NSImage
+        let to: CGPoint
+        let delay: Double
+    }
+    let id = UUID()
+    var start = Date()
+    let zip: URL
+    let zipIcon: NSImage
+    let from: CGPoint
+    let clean: Bool
+    var zipTo: CGPoint?          // Unzip only: where the zip's tile sits once the new files are in
+    var flyers: [Flyer] = []
+
+    static let rip = 0.14        // zipper reaches the bottom, the icon tears open
+    static let launch0 = 0.18    // first file leaves
+    static let stagger = 0.055
+    static let flight = 0.44
+    static let maxFlyers = 8
+
+    func launch(_ f: Flyer) -> Double { Self.launch0 + f.delay }
+    func land(_ f: Flyer) -> Double { launch(f) + Self.flight }
+    var lastDelay: Double { flyers.last?.delay ?? 0 }
+    var closeAt: Double { Self.launch0 + lastDelay + 0.1 }       // Unzip: halves start zipping back up
+    var zipLand: Double { closeAt + 0.12 + 0.26 }
+    var duration: Double { max(Self.launch0 + lastDelay + Self.flight, clean ? 0.7 : zipLand) + 0.35 }
+}
+
 /// Sounds load and play on a background queue, so they never hold up an animation.
 enum Sound {
-    static let names = ["Tink", "Bottle", "Blow", "Glass"]
+    static let names = ["Tink", "Bottle", "Blow", "Glass", "Pop"]
     private static let queue = DispatchQueue(label: "notch.sound", qos: .userInitiated)
     private static var cache: [String: NSSound] = [:]
 
@@ -740,6 +1449,247 @@ struct TeleportLayer: View {
     }
 }
 
+enum Ease {
+    static func clamp(_ x: Double) -> Double { min(1, max(0, x)) }
+    static func out(_ x: Double) -> Double { 1 - pow(1 - clamp(x), 3) }
+    static func inn(_ x: Double) -> Double { pow(clamp(x), 3) }
+    static func inOut(_ x: Double) -> Double {
+        let x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2
+    }
+    static func back(_ x: Double) -> Double {            // overshoots a little, then settles
+        let x = clamp(x), c1 = 1.70158, c3 = c1 + 1
+        return 1 + c3 * pow(x - 1, 3) + c1 * pow(x - 1, 2)
+    }
+}
+
+/// Draws every unzip effect in progress, above the tiles.
+struct UnzipLayer: View {
+    @ObservedObject var state: NotchState
+    var body: some View {
+        ZStack {
+            if state.expanded || state.split {
+                ForEach(state.unzipFx) { fx in
+                    TimelineView(.animation) { ctx in
+                        UnzipFrame(fx: fx, t: ctx.date.timeIntervalSince(fx.start))
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+}
+
+/// One frame of the unzip effect at `t` seconds. Depends only on `t`, so DN_RENDER_UNZIP can draw a filmstrip.
+struct UnzipFrame: View {
+    let fx: UnzipFx
+    let t: Double
+
+    static let sparkColors = [Palette.gold, Palette.cyan, Palette.green, Palette.violet]
+
+    func lerp(_ a: CGPoint, _ b: CGPoint, _ e: Double) -> CGPoint {
+        CGPoint(x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e)
+    }
+    /// Point on the arc from `a` to `b` (a curve that rises above both).
+    func arc(_ a: CGPoint, _ b: CGPoint, _ e: Double, lift: CGFloat = 50) -> CGPoint {
+        let c = CGPoint(x: (a.x + b.x) / 2, y: min(a.y, b.y) - lift - abs(b.x - a.x) * 0.12)
+        let u = 1 - e
+        return CGPoint(x: u * u * a.x + 2 * u * e * c.x + e * e * b.x,
+                       y: u * u * a.y + 2 * u * e * c.y + e * e * b.y)
+    }
+
+    var body: some View {
+        ZStack {
+            halo
+            rings
+            sparks
+            if fx.clean { dust }
+            shell
+            zipper
+            ForEach(Array(fx.flyers.enumerated()), id: \.element.id) { i, f in flyer(f, i) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // Soft light behind the zip: builds while the zipper runs, flashes on the rip, then fades.
+    var halo: some View {
+        let p = t / UnzipFx.rip
+        let o = t < UnzipFx.rip ? 0.45 * Ease.clamp(p) : 0.95 * (1 - Ease.clamp((t - UnzipFx.rip) / 0.35))
+        let s = t < UnzipFx.rip ? 0.7 + 0.2 * Ease.clamp(p) : 0.9 + 0.5 * Ease.out((t - UnzipFx.rip) / 0.35)
+        return Circle()
+            .fill(RadialGradient(colors: [.white.opacity(0.9), Palette.cyan.opacity(0.6), Palette.violet.opacity(0.25), .clear],
+                                 center: .center, startRadius: 0, endRadius: 50))
+            .frame(width: 100, height: 100)
+            .scaleEffect(s)
+            .opacity(o)
+            .position(fx.from)
+    }
+
+    // Two shockwaves out of the rip.
+    var rings: some View {
+        ZStack {
+            ForEach(0..<2, id: \.self) { k in
+                let g = Ease.clamp((t - UnzipFx.rip - Double(k) * 0.07) / 0.4)
+                let e = Ease.out(g)
+                Circle()
+                    .stroke(k == 0 ? AnyShapeStyle(AngularGradient(colors: [Palette.cyan, Palette.violet, Color(red: 1, green: 0.45, blue: 0.85), Palette.cyan], center: .center))
+                                   : AnyShapeStyle(Color.white.opacity(0.8)),
+                            lineWidth: (k == 0 ? 3.5 : 1.5) * (1 - g) + 0.3)
+                    .frame(width: 34 + 130 * e, height: 34 + 130 * e)
+                    .opacity(g > 0 && g < 1 ? 1 - g : 0)
+                    .position(fx.from)
+            }
+        }
+    }
+
+    // Sparkles thrown out by the rip.
+    var sparks: some View {
+        let s = Ease.clamp((t - UnzipFx.rip) / 0.6)
+        let e = Ease.out(s)
+        return ZStack {
+            ForEach(0..<14, id: \.self) { i in
+                let a = Double(i) / 14 * 2 * .pi + (i.isMultiple(of: 2) ? 0.15 : -0.1)
+                let r = 58 * (i.isMultiple(of: 3) ? 1 : 0.72) * e
+                Image(systemName: i.isMultiple(of: 2) ? "sparkle" : "circle.fill")
+                    .font(.system(size: i.isMultiple(of: 2) ? 11 : 4))
+                    .foregroundColor(Self.sparkColors[i % 4])
+                    .scaleEffect(1 - s * 0.6)
+                    .opacity(s > 0 && s < 1 ? 1 - s : 0)
+                    .position(x: fx.from.x + cos(a) * r, y: fx.from.y + sin(a) * r)
+            }
+        }
+    }
+
+    // Extract & Clean: the empty shell crumbles into dust that drifts down.
+    var dust: some View {
+        let s = Ease.clamp((t - 0.24) / 0.55)
+        let e = Ease.out(s)
+        return ZStack {
+            ForEach(0..<12, id: \.self) { i in
+                let a = .pi * (0.1 + 0.8 * Double((i * 7) % 12) / 11)      // spread across the lower half
+                let reach = 0.45 + 0.55 * Double((i * 5) % 12) / 11         // uneven, so it scatters
+                Circle()
+                    .fill(Color.white.opacity(i.isMultiple(of: 2) ? 0.55 : 0.3))
+                    .frame(width: i.isMultiple(of: 3) ? 4 : 2.5, height: i.isMultiple(of: 3) ? 4 : 2.5)
+                    .position(x: fx.from.x + cos(a) * 36 * reach * e,
+                              y: fx.from.y + sin(a) * 18 * reach * e + (22 + 14 * reach) * s * s)
+                    .opacity(s > 0 && s < 1 ? 1 - s : 0)
+            }
+        }
+    }
+
+    // The zip itself: whole while the zipper runs, then two halves.
+    @ViewBuilder var shell: some View {
+        let icon = Image(nsImage: fx.zipIcon).resizable()
+        if t < UnzipFx.rip {
+            let p = Ease.clamp(t / UnzipFx.rip)
+            icon.frame(width: 48, height: 48)
+                .scaleEffect(1 + 0.1 * p)
+                .brightness(0.25 * p)
+                .offset(x: sin(t * 130) * 1.8 * p)
+                .position(fx.from)
+        } else if fx.clean {
+            let open = Ease.out((t - UnzipFx.rip) / 0.1)
+            let d = Ease.clamp((t - 0.24) / 0.42)
+            ForEach([-1.0, 1.0], id: \.self) { side in
+                half(icon, side)
+                    .rotationEffect(.degrees(side * (20 * open + 75 * d)), anchor: .bottom)
+                    .scaleEffect(1 - 0.4 * d)
+                    .brightness(-0.35 * d)
+                    .offset(x: side * (14 * open + 12 * d), y: 28 * Ease.inn(d))
+                    .opacity((1 - d) * (1 - d))
+                    .position(fx.from)
+            }
+        } else if t < fx.zipLand {
+            let open = Ease.out((t - UnzipFx.rip) / 0.1) * (1 - Ease.back((t - fx.closeAt) / 0.12))
+            let tr = Ease.inOut((t - fx.closeAt - 0.12) / 0.26)
+            let at = arc(fx.from, fx.zipTo ?? fx.from, tr, lift: 18)
+            ForEach([-1.0, 1.0], id: \.self) { side in
+                half(icon, side)
+                    .rotationEffect(.degrees(side * 20 * open), anchor: .bottom)
+                    .offset(x: side * 14 * open)
+                    .position(at)
+            }
+        }
+    }
+
+    func half(_ icon: Image, _ side: Double) -> some View {
+        icon.frame(width: 48, height: 48)
+            .mask(alignment: side < 0 ? .leading : .trailing) { Rectangle().frame(width: 24) }
+            .frame(width: 48, height: 48)
+            .shadow(color: Palette.cyan.opacity(0.6), radius: 6)
+    }
+
+    // The zipper: a bright line with a pull tab running down the middle of the icon.
+    @ViewBuilder var zipper: some View {
+        let p = Ease.out(t / UnzipFx.rip)
+        let fade = 1 - Ease.clamp((t - UnzipFx.rip) / 0.08)
+        if fade > 0 {
+            let h = 46 * p
+            ZStack {
+                Capsule()
+                    .fill(LinearGradient(colors: [.white, Palette.cyan], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 3, height: max(h, 1))
+                    .position(x: fx.from.x, y: fx.from.y - 23 + h / 2)
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.white)
+                    .frame(width: 7, height: 10)
+                    .position(x: fx.from.x, y: fx.from.y - 23 + h)
+            }
+            .shadow(color: Palette.cyan, radius: 5)
+            .opacity(fade)
+        }
+    }
+
+    // One extracted file: pops out of the rip, spins along an arc with a comet trail, lands with a ping.
+    @ViewBuilder func flyer(_ f: UnzipFx.Flyer, _ i: Int) -> some View {
+        let lt = t - fx.launch(f)
+        let dir: Double = i.isMultiple(of: 2) ? 1 : -1
+        if lt >= 0 && lt <= UnzipFx.flight {
+            let g = lt / UnzipFx.flight
+            let e = Ease.inOut(g)
+            let pos = arc(fx.from, f.to, e)
+            let scale = g < 0.3 ? 0.3 + 0.85 * Ease.back(g / 0.3) : 1.15 - 0.15 * Ease.inn((g - 0.3) / 0.7)
+            ZStack {
+                ForEach(1..<8, id: \.self) { k in
+                    let gk = g - Double(k) * 0.035
+                    if gk > 0 {
+                        let q = arc(fx.from, f.to, Ease.inOut(gk))
+                        Circle()
+                            .fill(k < 3 ? Color.white : (k < 5 ? Palette.cyan : Palette.violet))
+                            .frame(width: 13 * (1 - Double(k) / 8), height: 13 * (1 - Double(k) / 8))
+                            .blur(radius: 1.5)
+                            .opacity(0.75 * (1 - Double(k) / 8))
+                            .position(q)
+                    }
+                }
+                Image(nsImage: f.icon)
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                    .scaleEffect(scale)
+                    .rotationEffect(.degrees((1 - e) * 220 * dir))
+                    .shadow(color: Palette.cyan.opacity(0.9), radius: 8)
+                    .position(pos)
+            }
+        } else if lt > UnzipFx.flight && lt < UnzipFx.flight + 0.34 {
+            let g = (lt - UnzipFx.flight) / 0.34
+            ZStack {
+                Circle()
+                    .fill(RadialGradient(colors: [Palette.green.opacity(0.55), .clear], center: .center,
+                                         startRadius: 0, endRadius: 34))
+                    .frame(width: 68, height: 68)
+                    .opacity(1 - g)
+                Circle()
+                    .stroke(LinearGradient(colors: [Palette.green, Palette.cyan], startPoint: .top, endPoint: .bottom),
+                            lineWidth: 2.5 * (1 - g) + 0.3)
+                    .frame(width: 30 + 62 * Ease.out(g), height: 30 + 62 * Ease.out(g))
+                    .opacity(1 - g)
+            }
+            .position(f.to)
+        }
+    }
+}
+
 struct TileView: View {
     let item: DownloadItem
     var hidden = false
@@ -755,13 +1705,44 @@ struct TileView: View {
     static let staleDays = Int(ProcessInfo.processInfo.environment["DN_STALE_DAYS"] ?? "") ?? 7
     var stale: Bool { !item.isPartial && ageDays >= Self.staleDays }   // untouched for a week
     var fraction: Double? { item.isPartial ? model.progress[item.displayName] : nil }
+    var isZip: Bool { DownloadsModel.isZip(item) }
+    var extracting: Bool { model.extracting.contains(item.url) }
+    var converting: ConvertKind? { model.converting[item.url] }
+    var failure: String? { model.extractFailed[item.url] ?? model.convertFailed[item.url] }
+    var busy: Bool { extracting || converting != nil }
+    var showZipActions: Bool { hovering && isZip && !busy }
 
     var subtitle: String {
+        if extracting { return "Unzipping…" }
+        if let c = converting { return c == .smaller ? "Shrinking…" : "Making \(c.title)…" }
+        if let failure { return failure }
         var parts = [item.kind]
         if let f = fraction { parts[0] = "\(Int(f * 100))%" }
         if let s = item.size { parts.append(Self.sizeFormatter.string(fromByteCount: s)) }
-        if stale { parts.append("\(ageDays)d old") }
         return parts.joined(separator: " · ")
+    }
+
+    /// When it was last opened (Finder's "Last opened"); never opened files show when they arrived.
+    var when: String? {
+        guard !item.isPartial else { return nil }
+        if let o = item.opened { return "Opened " + Self.ago(o) }
+        return "Added " + Self.ago(item.date)
+    }
+
+    static let dayFormatter: DateFormatter = { let f = DateFormatter(); f.setLocalizedDateFormatFromTemplate("EEEE"); return f }()
+    static let dateFormatter: DateFormatter = { let f = DateFormatter(); f.setLocalizedDateFormatFromTemplate("MMMd"); return f }()
+    static let yearFormatter: DateFormatter = { let f = DateFormatter(); f.setLocalizedDateFormatFromTemplate("MMMdyyyy"); return f }()
+
+    /// "just now", "5m ago", "3h ago", "yesterday", "Tuesday", "Nov 28", "Nov 28, 2025".
+    static func ago(_ d: Date, now: Date = Date()) -> String {
+        let s = now.timeIntervalSince(d), cal = Calendar.current
+        if s < 60 { return "just now" }
+        if s < 3600 { return "\(Int(s / 60))m ago" }
+        if cal.isDateInToday(d) { return "\(Int(s / 3600))h ago" }
+        if cal.isDateInYesterday(d) { return "yesterday" }
+        if s < 6 * 86400 { return dayFormatter.string(from: d) }
+        if cal.isDate(d, equalTo: now, toGranularity: .year) { return dateFormatter.string(from: d) }
+        return yearFormatter.string(from: d)
     }
 
     func open() {
@@ -781,23 +1762,35 @@ struct TileView: View {
                 Image(nsImage: model.icon(for: item.url))
                     .resizable()
                     .frame(width: 48, height: 48)
-                    .opacity(item.isPartial ? 0.5 : 1)
-                if item.isPartial { ProgressRing(fraction: fraction) }
+                    .opacity(item.isPartial || busy ? 0.5 : 1)
+                if item.isPartial || extracting { ProgressRing(fraction: fraction) }
             }
             .frame(width: 48, height: 48)
-            VStack(spacing: 2) {
-                Text(item.displayName)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.white)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text(subtitle)
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
+            if showZipActions {
+                ZipActions(item: item, model: model, state: state)
+                    .transition(.opacity)
+            } else {
+                VStack(spacing: 2) {
+                    Text(item.displayName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundColor(failure != nil ? Palette.todoOpen : .white.opacity(0.5))
+                        .lineLimit(1)
+                    if let when {
+                        Text(when)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.35))
+                            .lineLimit(1)
+                    }
+                }
             }
         }
+        .animation(.easeOut(duration: 0.15), value: showZipActions)
         .saturation(stale ? 0 : 1)
         .opacity(stale ? 0.5 : 1)
         .animation(.easeOut(duration: 0.3), value: stale)
@@ -822,7 +1815,7 @@ struct TileView: View {
         .background(GeometryReader { g in
             Color.clear.preference(key: TileFramesKey.self, value: [item.id: g.frame(in: .named("notch"))])
         })
-        .opacity(hidden ? 0 : 1)
+        .opacity(hidden || state.unzipHidden.contains(item.id) || state.convertHidden.contains(item.id) ? 0 : 1)
         .contentShape(Rectangle())
         .onHover { inside in
             if inside { state.hoveredID = item.id } else if state.hoveredID == item.id { state.hoveredID = nil }
@@ -830,6 +1823,10 @@ struct TileView: View {
         .onTapGesture(perform: open)
         .onDrag {
             state.draggingURL = item.url
+            // The converter's wells show what this file can become while it is held (cleared on mouse up).
+            if state.showConverter && !busy {
+                state.dragKinds = Set(ConvertKind.allCases.filter { Converter.supports(item.url, $0) })
+            }
             // Hand over the real file's path. NSItemProvider(object: NSURL) made SwiftUI copy the file
             // into ~/Library/Caches/com.apple.SwiftUI.Drag-* and offer that copy instead, which
             // Terminal (and others) did not receive in time.
@@ -845,8 +1842,362 @@ struct TileView: View {
             Button("Open", action: open).disabled(item.isPartial)
             Button("Show in Finder", action: reveal)
             Button("Copy") { model.copy(item) }
+            if isZip {
+                Divider()
+                Button("Unzip") { model.extract(item, mode: .folder) }.disabled(extracting)
+                Button("Extract & Clean") { model.extract(item, mode: .clean) }.disabled(extracting)
+            }
+            let kinds = ConvertKind.allCases.filter { Converter.supports(item.url, $0) }
+            if !item.isPartial && !kinds.isEmpty {
+                Menu("Convert") {
+                    ForEach(kinds) { k in
+                        Button(k == .smaller ? "Make smaller" : "To \(k.title)") { model.convert(item.url, to: k) }
+                    }
+                }
+                .disabled(busy)
+            }
             Divider()
             Button("Move to Trash") { model.trash(item) }
+        }
+    }
+}
+
+/// Hovering a zip shows these two in place of its name.
+struct ZipActions: View {
+    let item: DownloadItem
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    var body: some View {
+        VStack(spacing: 4) {
+            ZipButton(title: "Unzip", symbol: "folder", tint: .white,
+                      key: item.url.path + "#unzip", state: state) { model.extract(item, mode: .folder) }
+                .help("Unzip into a folder in Downloads. The zip stays.")
+            ZipButton(title: "Extract & Clean", symbol: "sparkles", tint: Palette.cyan,
+                      key: item.url.path + "#clean", state: state) { model.extract(item, mode: .clean) }
+                .help("Put the files straight into Downloads and move the zip to the Trash  (Cmd+Z undoes)")
+        }
+        .padding(.top, 3)
+    }
+}
+
+struct ZipButton: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+    let key: String
+    @ObservedObject var state: NotchState     // hover lives in NotchState (no @State available)
+    let action: () -> Void
+    var over: Bool { state.hoveredZipButton == key }
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 9, weight: .semibold))
+                Text(title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+            }
+            .foregroundColor(tint)
+            .padding(.horizontal, 9)
+            .frame(height: 19)
+            .background(Capsule().fill(tint.opacity(over ? 0.28 : 0.15)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { state.hoveredZipButton = key } else if state.hoveredZipButton == key { state.hoveredZipButton = nil }
+        }
+        .animation(.easeOut(duration: 0.12), value: over)
+    }
+}
+
+// MARK: - Converter card
+
+struct ConvertNote: Equatable {
+    let id = UUID()
+    let text: String
+    let color: Color
+}
+
+struct WellFramesKey: PreferenceKey {
+    static var defaultValue: [ConvertKind: CGRect] = [:]
+    static func reduce(value: inout [ConvertKind: CGRect], nextValue: () -> [ConvertKind: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Below the files, left of the trash. Drag a file from the notch onto a format; the new file replaces it
+/// in Downloads (the original goes to the Trash, Cmd+Z undoes). Opens with the notch; the ... menu turns it off.
+struct ConverterCard: View {
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Palette.cyan)
+                Text("Convert").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                Spacer()
+            }
+            .frame(height: 18)
+            HStack(spacing: 6) {
+                ForEach(ConvertKind.allCases) { FormatWell(kind: $0, model: model, state: state) }
+            }
+            Text(status.text)
+                .font(.system(size: 10.5))
+                .foregroundColor(status.color)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .animation(nil, value: status.text)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .frame(width: Layout.converterSize.width, height: Layout.converterSize.height, alignment: .top)
+        .background(shape.fill(Color.black))
+        .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .contentShape(shape)
+        .onTapGesture {}          // clicks on the card do not dismiss the split view
+        .onPreferenceChange(WellFramesKey.self) { state.wellFrames = $0 }
+    }
+
+    var status: (text: String, color: Color) {
+        if let k = state.convertTarget, let url = state.draggingURL {
+            return (k == .smaller ? "Shrink \(url.lastPathComponent)" : "\(url.lastPathComponent) to \(k.title)", k.tint)
+        }
+        if let kinds = state.dragKinds {
+            return (kinds.isEmpty ? "This file can't be converted" : "Drop it on a format", .white.opacity(0.6))
+        }
+        if let busy = model.converting.first {
+            return ("Converting \(busy.key.lastPathComponent)…", .white.opacity(0.6))
+        }
+        if let n = state.convertNote { return (n.text, n.color) }
+        return ("Drag a file onto a format", .white.opacity(0.4))
+    }
+}
+
+struct FormatWell: View {
+    let kind: ConvertKind
+    @ObservedObject var model: DownloadsModel
+    @ObservedObject var state: NotchState
+    static var forRender = false      // DN_RENDER_CONVERT: drop targets can't be drawn offscreen
+
+    var body: some View {
+        if Self.forRender { well } else {
+            well.onDrop(of: [.fileURL], delegate: ConvertDrop(kind: kind, model: model, state: state))
+        }
+    }
+
+    @ViewBuilder var well: some View {
+        let target = state.convertTarget == kind
+        let usable = state.dragKinds.map { $0.contains(kind) }      // nil while nothing is held
+        let busy = model.converting.first { $0.value == kind }?.key
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        ZStack {
+            if let busy {
+                // The dropped file sits in the well while it converts.
+                ZStack {
+                    Image(nsImage: model.icon(for: busy)).resizable().frame(width: 28, height: 28)
+                    ProgressRing(fraction: nil).scaleEffect(0.8)
+                }
+                .transition(.scale(scale: 1.3).combined(with: .opacity))
+            } else {
+                VStack(spacing: 5) {
+                    Image(systemName: kind.symbol).font(.system(size: 15, weight: .medium))
+                    Text(kind.title).font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(kind.tint)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 58)
+        .background(shape.fill(kind.tint.opacity(target ? 0.3 : usable == true ? 0.16 : 0.09)))
+        .overlay(shape.strokeBorder(kind.tint.opacity(target ? 0.95 : usable == true ? 0.5 : 0), lineWidth: target ? 1.5 : 1))
+        .background(GeometryReader { g in
+            Color.clear.preference(key: WellFramesKey.self, value: [kind: g.frame(in: .named("notch"))])
+        })
+        .shadow(color: kind.tint.opacity(target ? 0.55 : 0), radius: 9)
+        .scaleEffect(target ? 1.07 : 1)
+        .opacity(usable == false ? 0.3 : 1)
+        .saturation(usable == false ? 0 : 1)
+        .animation(.spring(response: 0.22, dampingFraction: 0.75), value: target)
+        .animation(.easeOut(duration: 0.15), value: usable)
+        .animation(.easeOut(duration: 0.18), value: busy)
+        .contentShape(shape)
+        .help(kind.help)
+    }
+}
+
+/// A well takes only a tile from the notch, and only if the file can become this format.
+struct ConvertDrop: DropDelegate {
+    let kind: ConvertKind
+    let model: DownloadsModel
+    let state: NotchState
+    func validateDrop(info: DropInfo) -> Bool { state.dragKinds?.contains(kind) ?? false }
+    func dropEntered(info: DropInfo) { if validateDrop(info: info) { state.convertTarget = kind } }
+    func dropExited(info: DropInfo) { if state.convertTarget == kind { state.convertTarget = nil } }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool {
+        state.convertTarget = nil
+        state.dragKinds = nil
+        let fallback = state.draggingURL
+        state.draggingURL = nil
+        guard let p = info.itemProviders(for: [.fileURL]).first else { return false }
+        // Read the file from the drag itself; the tile being dragged is only the fallback.
+        p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            var url: URL?
+            if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+            else if let u = item as? URL { url = u }
+            DispatchQueue.main.async {
+                guard let u = url.map({ ($0 as NSURL).filePathURL ?? $0 }) ?? fallback else { return }
+                model.convert(u, to: kind)
+            }
+        }
+        return true
+    }
+}
+
+/// A converted file pops out of the well (or out of its old tile) and arcs to its new tile, with its new
+/// format riding along underneath ("JPG", "-64%"). Times are seconds from `start`.
+struct ConvertFx: Identifiable {
+    let id = UUID()
+    var start = Date()
+    let icon: NSImage
+    let from: CGPoint
+    var to: CGPoint?                 // nil: no visible tile to fly to, so it just pops and floats off
+    let tint: Color
+    let chip: String
+
+    static let pop = 0.12            // grows out of the well
+    static let flight = 0.42
+    static let land = pop + flight - 0.02
+    static let duration = land + 0.34
+}
+
+struct ConvertLayer: View {
+    @ObservedObject var state: NotchState
+    var body: some View {
+        ZStack {
+            if state.expanded || state.split {
+                ForEach(state.convertFx) { fx in
+                    TimelineView(.animation) { ctx in
+                        ConvertFrame(fx: fx, t: ctx.date.timeIntervalSince(fx.start))
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+}
+
+/// One frame of the convert effect at `t` seconds (pure, so DN_RENDER_CONVERT can draw a filmstrip).
+struct ConvertFrame: View {
+    let fx: ConvertFx
+    let t: Double
+
+    func arc(_ a: CGPoint, _ b: CGPoint, _ e: Double) -> CGPoint {
+        let c = CGPoint(x: (a.x + b.x) / 2 - (b.x - a.x) * 0.15, y: min(a.y, b.y) - 36 - abs(b.x - a.x) * 0.1)
+        let u = 1 - e
+        return CGPoint(x: u * u * a.x + 2 * u * e * c.x + e * e * b.x, y: u * u * a.y + 2 * u * e * c.y + e * e * b.y)
+    }
+
+    var body: some View {
+        ZStack {
+            burst
+            if let to = fx.to { flight(to); ping(to) } else { drift }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    var chip: some View {
+        Text(fx.chip)
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundColor(.black)
+            .padding(.horizontal, 6)
+            .frame(height: 15)
+            .background(Capsule().fill(fx.tint))
+    }
+
+    // A ring leaves the well as the file comes out.
+    var burst: some View {
+        let g = Ease.clamp(t / 0.32)
+        return Circle()
+            .stroke(fx.tint, lineWidth: 2.5 * (1 - g) + 0.3)
+            .frame(width: 26 + 58 * Ease.out(g), height: 26 + 58 * Ease.out(g))
+            .opacity(g > 0 && g < 1 ? 1 - g : 0)
+            .position(fx.from)
+    }
+
+    var popScale: Double { 0.45 + 0.65 * Ease.back(t / ConvertFx.pop) }
+
+    @ViewBuilder func flight(_ to: CGPoint) -> some View {
+        if t < ConvertFx.land {
+            let g = Ease.clamp((t - ConvertFx.pop + 0.02) / ConvertFx.flight)
+            let e = Ease.inOut(g)
+            let pos = arc(fx.from, to, e)
+            let scale = t < ConvertFx.pop ? popScale : 1.1 - 0.1 * g
+            ZStack {
+                ForEach(1..<6, id: \.self) { k in
+                    let gk = g - Double(k) * 0.04
+                    if gk > 0 {
+                        Circle()
+                            .fill(k < 3 ? Color.white : fx.tint)
+                            .frame(width: 11 * (1 - Double(k) / 6), height: 11 * (1 - Double(k) / 6))
+                            .blur(radius: 1.5)
+                            .opacity(0.7 * (1 - Double(k) / 6))
+                            .position(arc(fx.from, to, Ease.inOut(gk)))
+                    }
+                }
+                Image(nsImage: fx.icon)
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                    .scaleEffect(scale)
+                    .shadow(color: fx.tint.opacity(0.85), radius: 8)
+                    .position(pos)
+                chip
+                    .scaleEffect(scale)
+                    .opacity(Ease.clamp(t / 0.1) * (1 - Ease.clamp((g - 0.7) / 0.3)))
+                    .position(x: pos.x, y: pos.y + 31 * scale)
+            }
+        }
+    }
+
+    // Lands: a soft flash and a ring on the new tile.
+    @ViewBuilder func ping(_ to: CGPoint) -> some View {
+        if t >= ConvertFx.land && t < ConvertFx.duration {
+            let g = (t - ConvertFx.land) / (ConvertFx.duration - ConvertFx.land)
+            ZStack {
+                Circle()
+                    .fill(RadialGradient(colors: [fx.tint.opacity(0.5), .clear], center: .center, startRadius: 0, endRadius: 34))
+                    .frame(width: 68, height: 68)
+                    .opacity(1 - g)
+                Circle()
+                    .stroke(LinearGradient(colors: [fx.tint, Palette.green], startPoint: .top, endPoint: .bottom),
+                            lineWidth: 2.5 * (1 - g) + 0.3)
+                    .frame(width: 30 + 60 * Ease.out(g), height: 30 + 60 * Ease.out(g))
+                    .opacity(1 - g)
+            }
+            .position(to)
+        }
+    }
+
+    // Nowhere to fly (the new tile is scrolled away): pop out, then float up and fade.
+    @ViewBuilder var drift: some View {
+        if t < ConvertFx.duration {
+            let g = Ease.clamp((t - ConvertFx.pop) / (ConvertFx.duration - ConvertFx.pop))
+            let scale = t < ConvertFx.pop ? popScale : 1.1 - 0.1 * g
+            let pos = CGPoint(x: fx.from.x, y: fx.from.y - 34 * Ease.out(g))
+            ZStack {
+                Image(nsImage: fx.icon).resizable().frame(width: 40, height: 40)
+                    .scaleEffect(scale)
+                    .shadow(color: fx.tint.opacity(0.85), radius: 8)
+                    .position(pos)
+                chip.position(x: pos.x, y: pos.y + 28)
+            }
+            .opacity(1 - Ease.inn(g))
         }
     }
 }
@@ -891,6 +2242,7 @@ struct HeaderButtons: View {
                 Toggle("Sounds", isOn: $state.soundsOn)
                 Toggle("System stats", isOn: $state.showStats)
                 Toggle("To do list", isOn: $state.showTodos)
+                Toggle("File converter", isOn: $state.showConverter)
                 Divider()
                 Button("Quit Downloads Notch") { NSApp.terminate(nil) }
             } label: {
@@ -1122,11 +2474,22 @@ struct NotchView: View {
                 .padding(.top, (state.split ? Layout.splitBottom(notch) : Layout.notchExpanded(notch).height) + Layout.trashGap + 6)
                 .transition(.scale(scale: 0.9, anchor: .top).combined(with: .opacity))
             }
+            if state.showConverter && (state.expanded || state.split) && !state.dragHint {
+                // Placed with padding (real layout, not .offset), so each well takes drops where it is drawn.
+                ConverterCard(model: model, state: state)
+                    .padding(.trailing, -Layout.converterX * 2)
+                    .padding(.top, (state.split ? Layout.splitBottom(notch) : Layout.notchExpanded(notch).height)
+                                   + Layout.trashGap)
+                    // Opens with the notch, like the side panels: hangs from the files and grows into place.
+                    .transition(.scale(scale: 0.9, anchor: .top).combined(with: .opacity))
+            }
             TrashBubble(open: (state.expanded || state.split) && !state.dragHint,
                         y: (state.split ? Layout.splitBottom(notch) : Layout.notchExpanded(notch).height)
                             + Layout.trashGap,
                         model: model, state: state)
             TeleportLayer(state: state)
+            UnzipLayer(state: state)
+            ConvertLayer(state: state)
             if let p = state.pulse, p.kind == .clean, !state.expanded {
                 SparkleBurst(start: p.start)
                     .padding(.top, notch.height - 66)
@@ -1148,6 +2511,7 @@ struct NotchView: View {
         .animation(state.split ? Self.splitOpen : Self.splitClose, value: state.split)
         .animation(.spring(response: 0.45, dampingFraction: 0.62), value: state.pulse)
         .animation(.easeOut(duration: 0.15), value: state.saveTargeted)
+        .animation(.easeOut(duration: 0.15), value: state.showConverter)   // turned on or off from the ... menu
         .animation(.spring(response: 0.35, dampingFraction: 0.75), value: state.dragHint)
         .animation(.spring(response: 0.45, dampingFraction: 0.7), value: model.items.contains(where: \.isPartial))
         .environment(\.colorScheme, .dark)
@@ -2272,6 +3636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var dragBaseline = NSPasteboard(name: .drag).changeCount
     var fileDragging = false
     var dropZone: NSRect = .zero
+    var converterRect: NSRect = .zero // converter card below the single view, in screen coordinates
     func sound(_ name: String, volume: Float = 0.35) { Sound.play(name, state.soundsOn, volume: volume) }
     func trashSound() {
         guard Date().timeIntervalSince(lastTrashSound) > 1.5 else { return }
@@ -2284,7 +3649,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onDismiss = { [weak self] in self?.closeSplit() }
         model.willChange = { [weak self] old, new in self?.itemsWillChange(old: old, new: new) }
         model.onTrashed = { [weak self] in self?.trashSound() }
+        model.onExtracted = { [weak self] zip, placed, clean in self?.unzipped(zip: zip, placed: placed, clean: clean) }
+        model.onConverted = { [weak self] src, kind, result, placed in
+            self?.converted(src: src, kind: kind, result: result, placed: placed)
+        }
         state.onTrashDrop = { [weak self] icon in self?.crumple(icon) }
+        if let out = ProcessInfo.processInfo.environment["DN_RENDER_UNZIP"] {   // draw the unzip effect to PNGs and quit
+            MainActor.assumeIsolated { renderUnzipFilmstrips(prefix: out) }
+            exit(0)
+        }
+        if let out = ProcessInfo.processInfo.environment["DN_RENDER_CONVERT"] { // draw the converter to PNGs and quit
+            MainActor.assumeIsolated { renderConverter(prefix: out) }
+            exit(0)
+        }
         Sound.warmUp()
         buildPanel()
         todos.start()                                // live all the time: the top bar shows the counts
@@ -2321,6 +3698,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "portal":
                 setExpanded(true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.state.trashTargeted = true }
+            case "unzip", "extract-clean":     // runs on the first zip in the folder (use with DN_FOLDER); result in the log
+                setExpanded(true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {      // once the panel has opened
+                    if let z = self.model.items.first(where: DownloadsModel.isZip) {
+                        self.model.extract(z, mode: preview == "unzip" ? .folder : .clean)
+                    } else { log("unzip test: no zip in \(self.model.folder.path)") }
+                }
+            case _ where preview.hasPrefix("convert-"):
+                // convert-pdf, convert-jpg, convert-png, convert-smaller: converts the first file that can (use with
+                // DN_FOLDER, optionally DN_CONVERT_FILE=<name>); the result is in the log.
+                setExpanded(true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    guard let kind = ConvertKind(rawValue: String(preview.dropFirst("convert-".count))) else { return }
+                    let want = ProcessInfo.processInfo.environment["DN_CONVERT_FILE"]
+                    if let f = self.model.items.first(where: { (want == nil || $0.url.lastPathComponent == want)
+                                                               && Converter.supports($0.url, kind) }) {
+                        self.model.convert(f.url, to: kind)
+                    } else { log("convert test: nothing in \(self.model.folder.path) can become \(kind.rawValue)") }
+                }
+                if ProcessInfo.processInfo.environment["DN_CONVERT_UNDO"] != nil {   // then Cmd+Z
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                        log("convert test: undo -> \(UndoStack.shared.undo() ?? "nothing to undo")")
+                        self.model.reload()
+                    }
+                }
+            case "ziphover":                   // the hover buttons on the first zip
+                setExpanded(true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    self.state.hoveredID = self.model.items.first(where: DownloadsModel.isZip)?.id
+                }
             case "crumple":
                 setExpanded(true)
                 if let f = model.items.first { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.crumple(self.model.icon(for: f.url)) } }
@@ -2383,6 +3790,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         todoRect = NSRect(x: screen.frame.midX - Layout.statsX(split: false) - Layout.statsWidth / 2,
                           y: screen.frame.maxY - Layout.statsTop(notch) - Layout.statsHeight,
                           width: Layout.statsWidth, height: Layout.statsHeight).insetBy(dx: -12, dy: -12)
+        let conv = Layout.converterSize
+        converterRect = NSRect(x: screen.frame.midX + Layout.converterX - conv.width / 2,
+                               y: screen.frame.maxY - expanded.height - Layout.trashGap - conv.height,
+                               width: conv.width, height: conv.height).insetBy(dx: -12, dy: -12)
 
         let p = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
@@ -2426,6 +3837,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if state.split { panel.makeKey() }
         }
         setEscHotKey(state.expanded || state.split)
+        if NSEvent.pressedMouseButtons == 0 && (state.dragKinds != nil || state.convertTarget != nil) {
+            state.dragKinds = nil            // the drag ended somewhere other than a well
+            state.convertTarget = nil
+        }
         let mouse = NSEvent.mouseLocation
         // Is a file being dragged (from Finder or anywhere)? The drag pasteboard changes when a drag starts.
         let dragPB = NSPasteboard(name: .drag)
@@ -2456,6 +3871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let over = expandedRect.contains(mouse)
             || (state.showStats && statsRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
             || (state.showTodos && todoRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
+            || (state.showConverter && converterRect.union(expandedRect).contains(mouse))
         if over || NSEvent.pressedMouseButtons != 0 {
             outsideSince = nil
         } else if let since = outsideSince {
@@ -2481,6 +3897,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.makeKey()   // so Space can open Quick Look
         } else {
             state.saveTargeted = false
+            stopUnzipFx()
+            resetConverter()
             giveBackKeyboard()
         }
     }
@@ -2499,7 +3917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func itemsWillChange(old: [DownloadItem], new: [DownloadItem]) {
         teleportIfNeeded(old: old, new: new)
         let oldIDs = Set(old.map(\.id))
-        let arrived = new.filter { !$0.isPartial && !oldIDs.contains($0.id) }
+        // Files from an unzip have their own effect and sound.
+        let arrived = new.filter { !$0.isPartial && !oldIDs.contains($0.id) && !state.unzipHidden.contains($0.id) }
         if let first = arrived.first {
             sound("Tink")
             if !state.expanded && !state.split { showPulse(Pulse(kind: .arrival, icon: model.icon(for: first.url))) }
@@ -2683,11 +4102,278 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.frozenRight = nil
         state.activeTeleports = 0
         state.saveTargeted = false
+        stopUnzipFx()
+        resetConverter()
         if previewVisible { QLPreviewPanel.shared().orderOut(nil) }
         previewing = false
         panel.ignoresMouseEvents = true
         waitForLeave = true
         giveBackKeyboard()
+    }
+}
+
+// MARK: - Unzip effect
+
+extension AppDelegate {
+    func iconCenter(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.minY + 9 + 24) }
+
+    /// A zip just unpacked: rip it open where its tile is and send the new files flying to their tiles.
+    /// Runs before the list reloads, so the zip's tile is still where the pointer clicked.
+    func unzipped(zip: URL, placed: [URL], clean: Bool) {
+        sound("Pop", volume: 0.5)
+        guard state.expanded || state.split, let src = state.tileFrames[zip] else { return }
+        let fx = UnzipFx(zip: zip, zipIcon: model.icon(for: zip), from: iconCenter(src), clean: clean)
+        let hidden = Set(placed + [zip])
+        state.unzipHidden.formUnion(hidden)
+        state.unzipFx.append(fx)
+        let n = Self.notchSize(on: Self.targetScreen())
+        let bottom = state.split ? Layout.splitBottom(n) : Layout.notchExpanded(n).height   // lower edge of the files
+
+        // The new tiles get their places once the grid lays them out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, let i = self.state.unzipFx.firstIndex(where: { $0.id == fx.id }) else { return }
+            var flyers: [UnzipFx.Flyer] = []
+            for url in placed {
+                guard flyers.count < UnzipFx.maxFlyers, let r = self.state.tileFrames[url], r.midY < bottom else { continue }
+                flyers.append(.init(url: url, icon: self.model.icon(for: url), to: self.iconCenter(r),
+                                    delay: Double(flyers.count) * UnzipFx.stagger))
+            }
+            self.state.unzipFx[i].flyers = flyers
+            if !clean, let r = self.state.tileFrames[zip], r.midY < bottom { self.state.unzipFx[i].zipTo = self.iconCenter(r) }
+            let live = self.state.unzipFx[i]
+            let stillPlaying = { [weak self] in self?.state.unzipFx.contains { $0.id == fx.id } ?? false }
+            func at(_ t: Double, _ run: @escaping () -> Void) {
+                let wait = max(0, live.start.addingTimeInterval(t).timeIntervalSinceNow)
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { if stillPlaying() { run() } }
+            }
+            // Each real tile appears the moment its file lands.
+            for (k, f) in flyers.enumerated() {
+                at(live.land(f)) { [weak self] in
+                    if k == 0 { self?.sound("Tink", volume: 0.2) }
+                    withAnimation(.easeOut(duration: 0.1)) { _ = self?.state.unzipHidden.remove(f.url) }
+                }
+            }
+            if !clean {
+                at(live.zipLand) { [weak self] in
+                    withAnimation(.easeOut(duration: 0.1)) { _ = self?.state.unzipHidden.remove(zip) }
+                }
+            }
+            // Done: drop the effect and show anything that had no flight (off screen, or past the first few).
+            at(live.duration) { [weak self] in
+                guard let self else { return }
+                self.state.unzipFx.removeAll { $0.id == fx.id }
+                withAnimation(.easeOut(duration: 0.15)) { self.state.unzipHidden.subtract(hidden) }
+            }
+        }
+    }
+
+    func stopUnzipFx() {
+        state.unzipFx.removeAll()
+        state.unzipHidden.removeAll()
+    }
+
+    /// DN_RENDER_UNZIP=<path prefix>: draws both unzip effects frame by frame into
+    /// <prefix>-clean.png (Extract & Clean, three files) and <prefix>-unzip.png (Unzip, one folder).
+    @MainActor func renderUnzipFilmstrips(prefix: String) {
+        let zipIcon = NSWorkspace.shared.icon(for: .zip)
+        let stl = NSWorkspace.shared.icon(for: UTType(filenameExtension: "stl") ?? .data)
+        let folderIcon = NSWorkspace.shared.icon(for: .folder)
+        // A 3 x 2 grid of tiles like the open notch; the zip sits in the middle of the second row.
+        func slot(_ i: Int) -> CGPoint { CGPoint(x: 72 + CGFloat(i % 3) * 138, y: 64 + CGFloat(i / 3) * 110) }
+        let times = [0.03, 0.08, 0.13, 0.17, 0.22, 0.3, 0.4, 0.5, 0.62, 0.8]
+        for clean in [true, false] {
+            var fx = UnzipFx(zip: URL(fileURLWithPath: "/tmp/x.zip"), zipIcon: zipIcon, from: slot(4), clean: clean)
+            if clean {
+                fx.flyers = (0..<3).map {
+                    .init(url: URL(fileURLWithPath: "/tmp/\($0).stl"), icon: stl, to: slot($0), delay: Double($0) * UnzipFx.stagger)
+                }
+            } else {
+                fx.flyers = [.init(url: URL(fileURLWithPath: "/tmp/f"), icon: folderIcon, to: slot(0), delay: 0)]
+                fx.zipTo = slot(5)
+            }
+            let strip = VStack(spacing: 6) {
+                ForEach(0..<2, id: \.self) { row in
+                    HStack(spacing: 6) {
+                        ForEach(0..<5, id: \.self) { col in
+                            let t = times[row * 5 + col]
+                            ZStack(alignment: .topLeading) {
+                                RoundedRectangle(cornerRadius: 18).fill(Color.black)
+                                ForEach(0..<6, id: \.self) { i in
+                                    RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06))
+                                        .frame(width: 128, height: 100)
+                                        .position(x: slot(i).x, y: slot(i).y + 18)
+                                }
+                                UnzipFrame(fx: fx, t: t)
+                                Text(String(format: "t = %.2fs", t))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.6))
+                                    .padding(10)
+                            }
+                            .frame(width: 420, height: 250)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+            .background(Color(white: 0.15))
+            .environment(\.colorScheme, .dark)
+            let r = ImageRenderer(content: strip)
+            r.scale = 1
+            guard let cg = r.cgImage,
+                  let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+                log("unzip render failed"); continue
+            }
+            try? png.write(to: URL(fileURLWithPath: prefix + (clean ? "-clean.png" : "-unzip.png")))
+        }
+    }
+}
+
+// MARK: - Converter and its effect
+
+extension AppDelegate {
+    /// The notch closed: drop any drag state, message and effect in flight (the card itself stays on).
+    func resetConverter() {
+        state.dragKinds = nil
+        state.convertTarget = nil
+        state.convertNote = nil
+        state.convertFx.removeAll()
+        state.convertHidden.removeAll()
+    }
+
+    func showNote(_ n: ConvertNote) {
+        state.convertNote = n
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.state.convertNote?.id == n.id { self?.state.convertNote = nil }
+        }
+    }
+
+    /// A conversion finished (before the list reloads). The new file pops out of the well it was dropped on
+    /// (or out of its old tile, from the right click menu) and arcs to its new tile, which shows when it lands.
+    func converted(src: URL, kind: ConvertKind, result: Result<Converter.Made, Error>, placed: [URL]) {
+        let made: Converter.Made
+        switch result {
+        case .failure(let err):
+            if case .noGain? = err as? Converter.Failure {
+                showNote(ConvertNote(text: "\(src.lastPathComponent) is already as small as it gets", color: .white.opacity(0.6)))
+            } else {
+                let why = (err as? Converter.Failure)?.short ?? "Couldn't convert"
+                showNote(ConvertNote(text: "\(why): \(src.lastPathComponent)", color: Palette.todoOpen))
+                sound("Basso", volume: 0.3)
+            }
+            return
+        case .success(let m): made = m
+        }
+        guard let first = placed.first else {
+            showNote(ConvertNote(text: "Couldn't convert: \(src.lastPathComponent)", color: Palette.todoOpen)); return
+        }
+        let saved = made.chip.hasPrefix("−") ? ", \(made.chip.dropFirst()) smaller" : ""
+        showNote(ConvertNote(text: "Saved \(first.lastPathComponent)\(saved)", color: Palette.green))
+        sound("Pop", volume: 0.45)
+
+        guard state.expanded || state.split, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let origin = state.showConverter ? state.wellFrames[kind].map { CGPoint(x: $0.midX, y: $0.midY) }
+                                         : state.tileFrames[src].map(iconCenter)
+        guard let from = origin else { return }
+        let fx = ConvertFx(icon: model.icon(for: first), from: from, tint: kind.tint, chip: made.chip)
+        state.convertHidden.insert(first)
+        state.convertFx.append(fx)
+        let n = Self.notchSize(on: Self.targetScreen())
+        let bottom = state.split ? Layout.splitBottom(n) : Layout.notchExpanded(n).height   // lower edge of the files
+
+        // The new tile gets its place once the grid lays it out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, let i = self.state.convertFx.firstIndex(where: { $0.id == fx.id }) else { return }
+            if let r = self.state.tileFrames[first], r.midY < bottom, r.midY > n.height {
+                self.state.convertFx[i].to = self.iconCenter(r)
+            } else {
+                withAnimation(.easeOut(duration: 0.15)) { _ = self.state.convertHidden.remove(first) }
+            }
+            let live = self.state.convertFx[i]
+            let playing = { [weak self] in self?.state.convertFx.contains { $0.id == fx.id } ?? false }
+            func at(_ t: Double, _ run: @escaping () -> Void) {
+                let wait = max(0, live.start.addingTimeInterval(t).timeIntervalSinceNow)
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { if playing() { run() } }
+            }
+            if live.to != nil {
+                at(ConvertFx.land) { [weak self] in
+                    self?.sound("Tink", volume: 0.2)
+                    withAnimation(.easeOut(duration: 0.1)) { _ = self?.state.convertHidden.remove(first) }
+                }
+            }
+            at(ConvertFx.duration) { [weak self] in
+                self?.state.convertFx.removeAll { $0.id == fx.id }
+                self?.state.convertHidden.remove(first)
+            }
+        }
+    }
+
+    /// DN_RENDER_CONVERT=<path prefix>: draws the converter card in each state (<prefix>-card.png), the flight
+    /// frame by frame (<prefix>-flight.png) and the first six tiles of the folder (<prefix>-tiles.png).
+    @MainActor func renderConverter(prefix: String) {
+        func save(_ view: some View, _ suffix: String) {
+            let r = ImageRenderer(content: view.environment(\.colorScheme, .dark))
+            r.scale = 2
+            guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+            else { log("converter render failed: \(suffix)"); return }
+            try? png.write(to: URL(fileURLWithPath: prefix + suffix))
+        }
+        FormatWell.forRender = true
+        let sample = model.items.first?.url ?? URL(fileURLWithPath: "/tmp/IMG_2041.heic")
+        func card(_ label: String, _ setup: (NotchState) -> Void) -> some View {
+            let s = NotchState()
+            s.showConverter = true
+            setup(s)
+            return VStack(alignment: .leading, spacing: 4) {
+                Text(label).font(.system(size: 11)).foregroundColor(.white.opacity(0.6))
+                ConverterCard(model: model, state: s)
+            }
+        }
+        let busyModel = DownloadsModel()
+        busyModel.converting[sample] = .jpg
+        save(HStack(alignment: .top, spacing: 14) {
+            card("Idle") { _ in }
+            card("Dragging a HEIC over JPG") { s in
+                s.draggingURL = sample; s.dragKinds = [.pdf, .jpg, .png, .smaller]; s.convertTarget = .jpg
+            }
+            card("Dragging a zip (only Smaller... none)") { s in s.draggingURL = sample; s.dragKinds = [] }
+            card("Dragging a JPG") { s in s.draggingURL = sample; s.dragKinds = [.pdf, .png, .smaller] }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Converting").font(.system(size: 11)).foregroundColor(.white.opacity(0.6))
+                ConverterCard(model: busyModel, state: { let s = NotchState(); s.showConverter = true; return s }())
+            }
+            card("Done") { s in s.convertNote = ConvertNote(text: "Saved IMG_2041.jpg", color: Palette.green) }
+        }.padding(14).background(Color(white: 0.15)), "-card.png")
+
+        let icon = NSWorkspace.shared.icon(for: .jpeg)
+        var fx = ConvertFx(icon: icon, from: CGPoint(x: 120, y: 330), tint: ConvertKind.jpg.tint, chip: "JPG")
+        fx.to = CGPoint(x: 90, y: 60)
+        let times = [0.02, 0.06, 0.1, 0.16, 0.24, 0.32, 0.42, 0.5, 0.58, 0.72]
+        save(VStack(spacing: 6) {
+            ForEach(0..<2, id: \.self) { row in
+                HStack(spacing: 6) {
+                    ForEach(0..<5, id: \.self) { col in
+                        let t = times[row * 5 + col]
+                        ZStack(alignment: .topLeading) {
+                            RoundedRectangle(cornerRadius: 18).fill(Color.black)
+                            ForEach(0..<3, id: \.self) { i in
+                                RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06))
+                                    .frame(width: 120, height: 104).position(x: 90 + CGFloat(i) * 126, y: 78)
+                            }
+                            RoundedRectangle(cornerRadius: 12).fill(ConvertKind.jpg.tint.opacity(0.16))
+                                .frame(width: 46, height: 58).position(fx.from)
+                            ConvertFrame(fx: fx, t: t)
+                            Text(String(format: "t = %.2fs", t)).font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.white.opacity(0.6)).padding(10).frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                        .frame(width: 420, height: 380)
+                    }
+                }
+            }
+        }.padding(6).background(Color(white: 0.15)), "-flight.png")
+
+        save(TileGrid(items: Array(model.items.prefix(6)), model: model, state: NotchState())
+                .frame(width: Layout.notchWidth - 24)
+                .padding(12).background(Color.black), "-tiles.png")
     }
 }
 
