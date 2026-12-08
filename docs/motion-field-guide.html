@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Downloads Notch Motion</title>
+<meta name="claude:search" content="A field guide to every animation curve in a macOS menu bar app called Downloads Notch. Spring and easing curves are drawn as step responses on an oscilloscope style screen, ranked by overshoot and settling time, and laid out as timelines for the trash, teleport, split and merge effects. Pick a curve to replay it on a small notch. Also known as a motion audit or easing curve catalog.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+/* VOICE work: a lab readout, exact and quiet, written for the person who tuned these springs
+   IDEA an oscilloscope capturing the app's motion as step responses, read like a datasheet
+   PICTURE the scope: every spring's step response on one graticule, trash springs in gold, the chosen one in cyan
+   COLOUR scope black #07090b, panel #0f1417, ink #e9eff3, the app's own cyan #59d9ff, violet #9e66ff, gold #ffd659
+   TYPE Inter Tight 700 for titles, Inter for text and figures
+   LAYOUT laptop: title band, then scope 2/3 beside the readout and notch demo 1/3; phone: title, scope, readout, lists */
+:root{color-scheme:dark;--bg:#07090b;--panel:#0f1417;--line:#1c262c;--grid:#162026;--ink:#e9eff3;--mute:#93a3ad;--cyan:#59d9ff;--violet:#9e66ff;--gold:#ffd659}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:20px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,-apple-system,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2,h3{font-family:"Inter Tight",Inter,system-ui,sans-serif;letter-spacing:-.02em;line-height:1.05;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,52px);font-weight:700}
+h2{font-size:clamp(24px,3vw,32px);font-weight:700;margin-bottom:10px}
+h3{font-size:21px;font-weight:600}
+p{margin:0 0 12px;max-width:68ch}
+.kicker{color:var(--mute);font-size:15px;margin-bottom:10px}
+.lead{font-size:17px;color:#c9d4da;margin-top:14px}
+.top{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:20px;margin-top:26px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px}
+.fig{position:relative;min-height:420px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%;touch-action:manipulation;cursor:crosshair}
+svg text{font:13px Inter,sans-serif;fill:var(--mute);paint-order:stroke;stroke:var(--panel);stroke-width:4px}
+.read{padding:18px;display:flex;flex-direction:column;gap:12px}
+.read .what{color:#c9d4da;font-size:15px;margin:0}
+code{font:13px/1.4 ui-monospace,Menlo,monospace;color:#b9e9ff;overflow-wrap:anywhere}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.figs div{background:#0a0f12;border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.figs b{display:block;font:600 22px "Inter Tight",Inter,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums}
+.figs span{font-size:13px;color:var(--mute)}
+.stage{position:relative;height:170px;border-radius:10px;overflow:hidden;background:linear-gradient(160deg,#30475a,#5b4a6e)}
+.stage::before{content:"";position:absolute;left:0;right:0;top:0;height:14px;background:rgba(255,255,255,.18)}
+.notch{position:absolute;left:50%;top:0;transform:translateX(-50%);background:#000;border-radius:0 0 12px 12px;box-shadow:0 8px 18px rgba(0,0,0,.35)}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+button{font:inherit;color:inherit}
+.btn{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid #2b3a42;background:#121b20;cursor:pointer;font-size:15px;font-weight:500}
+.btn:hover{background:#18242b}.btn[aria-pressed=true]{border-color:var(--cyan);color:var(--cyan)}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;color:var(--mute);font-size:14px;padding:12px 16px 0}
+.legend i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}
+.rank{display:grid;gap:2px;margin-top:14px}
+.row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) 3.6em 5.5em;gap:14px;align-items:center;text-align:left;width:100%;min-height:44px;padding:6px 10px;border:0;border-radius:8px;background:transparent;cursor:pointer}
+.row:hover{background:#0f171b}.row.on{background:#10222b}
+.row small{display:block;color:var(--mute);font-size:13px}
+.bar{position:relative;height:10px;border-radius:5px;background:#131c21}
+.bar i{position:absolute;left:0;top:0;bottom:0;border-radius:5px;background:#5d6f79}
+.bar.gold i{background:var(--gold)}
+.num{font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;font-size:15px}
+.head{color:var(--mute);font-size:13px;cursor:default}.head:hover{background:none}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+.seq{padding:16px}
+.seq h3{font-size:19px;margin-bottom:4px}
+.seq .sub{color:var(--mute);font-size:14px;margin-bottom:10px}
+.gl{display:grid;grid-template-columns:11.5em minmax(0,1fr);gap:10px;align-items:center;min-height:26px;font-size:14px}
+.gl .t{position:relative;height:12px;background:repeating-linear-gradient(90deg,#141d22 0 1px,transparent 1px calc(100%/10))}
+.gl .t i{position:absolute;top:1px;bottom:1px;border-radius:4px;background:var(--cyan);opacity:.85}
+.gl .t i.e{background:var(--violet)}.gl .t i.g{background:var(--gold)}
+.axis{display:grid;grid-template-columns:11.5em minmax(0,1fr);gap:10px;color:var(--mute);font-size:13px;margin-top:4px}
+.axis div{position:relative;height:1.4em}.axis div span{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}.axis div span:first-child{transform:none}.axis div span:last-child{transform:translateX(-100%)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;max-width:980px;font-size:15px}
+th{color:var(--mute);font-weight:500;text-align:left;font-size:13px;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid #121a1f;vertical-align:top}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.pick{cursor:pointer}tr.pick:hover td{background:#0f171b}tr.pick.on td{background:#10222b}
+.curves{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:14px}
+.curves .panel{padding:12px}.curves svg{width:100%;height:auto;display:block;margin-bottom:6px}
+.curves b{font-weight:600}.curves span{display:block;color:var(--mute);font-size:13px}
+.notes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 40px;margin-top:8px}
+.notes h3{font-size:19px;margin-bottom:6px}
+.notes p{color:#c9d4da;font-size:16px}
+footer{color:var(--mute);font-size:14px;border-top:1px solid var(--line)}
+@media(max-width:900px){.top,.two{grid-template-columns:minmax(0,1fr)}.curves{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.fig{min-height:320px}.head{display:none}.notes{grid-template-columns:minmax(0,1fr)}.gl,.axis{grid-template-columns:8.5em minmax(0,1fr)}.row{grid-template-columns:minmax(0,1fr) 3.6em 5em;gap:4px 10px}.row>:first-child{grid-column:1/-1}.head>:nth-child(2){display:none}
+table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid #121a1f}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 6px}.stack td::before{content:attr(data-l);color:var(--mute)}}
+@media(prefers-reduced-motion:reduce){.btn{transition:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <h1>The bounce lives in the trash</h1>
+  <p class="lead" id="lead">Downloads Notch times its motion with 45 curves. The springs that open, close and rearrange panels all settle in about a quarter second and barely overshoot. The four bounciest springs all belong to the trash can.</p>
+  <div class="top">
+    <div class="panel">
+      <div class="legend"><span><i style="background:#5d6f79"></i>Springs</span><span><i style="background:var(--gold)"></i>Trash springs</span><span><i style="background:var(--cyan)"></i>Selected</span><span>Tap or hover a trace to pick it</span></div>
+      <div class="fig" id="scopeBox"><svg id="scope" role="img" aria-label="Step responses of every spring in the app, time on the horizontal axis from 0 to 0.7 seconds"></svg></div>
+    </div>
+    <aside class="panel read" aria-live="polite">
+      <h3 id="rName">Split view opens</h3>
+      <p class="what" id="rWhat"></p>
+      <code id="rCode"></code>
+      <div class="figs">
+        <div><b id="rOver"></b><span>overshoot</span></div>
+        <div><b id="r90"></b><span>to 90%</span></div>
+        <div><b id="rSettle"></b><span id="rSettleL">settled (2%)</span></div>
+      </div>
+      <div class="stage" aria-hidden="true"><div class="notch" id="notch"></div></div>
+      <div class="btns"><button class="btn" id="play" type="button">Replay</button><button class="btn" id="slow" type="button" aria-pressed="false">Slow motion 4x</button></div>
+    </aside>
+  </div>
+</div></header>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+  <h2>Ranked by bounce</h2>
+  <p>Overshoot is how far past its target a spring travels before coming back. Settled means it stays within 2% of the target from then on.</p>
+  <div class="rank" id="rank"></div>
+</div></section>
+
+<section class="band" style="background:#0b0f12"><div class="wrap">
+  <h2>Four moments, on one clock</h2>
+  <p>Each bar starts when its animation starts. <span style="color:var(--cyan)">Cyan</span> springs run until they settle, <span style="color:var(--gold)">gold</span> ones are the trash's, and <span style="color:#b99bff">violet</span> eases run their fixed time.</p>
+  <div class="two" id="seqs"></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>Fades, fills and steps: the fixed-time curves</h2>
+  <p>Ease out starts fast and lands softly (curve 0, 0, 0.58, 1). Ease in starts slowly and leaves quickly (0.42, 0, 1, 1), so it is used for things on their way out. Pick a row to see it on the scope.</p>
+  <div class="scroll"><table class="stack"><thead><tr><th>What</th><th>Curve</th><th class="n">Runs</th><th class="n">Starts at</th><th class="n">Line</th></tr></thead><tbody id="eases"></tbody></table></div>
+</div></section>
+
+<section class="band" style="background:#0b0f12"><div class="wrap">
+  <h2>Hand-drawn curves for unzip and convert</h2>
+  <p>The unzip and convert effects skip SwiftUI's animations and draw each frame themselves in a TimelineView, using four small functions in <code>enum Ease</code>.</p>
+  <div class="curves" id="curves"></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>What the traces say</h2>
+  <div class="notes">
+    <div><h3>The structural springs are one family</h3><p id="nCalm"></p></div>
+    <div><h3>Only the split is allowed to swing</h3><p id="nSplit"></p></div>
+    <div><h3>The trash is the toy</h3><p id="nTrash"></p></div>
+    <div><h3>Slow motion skips the trash</h3><p><code>DN_SLOWMO</code> stretches the notch and split springs, the file list springs, the split panels' fades and the merge fade. The teleport only spaces its steps further apart; each step still plays at full speed. The trash crumple, the pulse and every hover fade ignore it, so in a slowed recording they look hurried next to everything else.</p></div>
+  </div>
+</div></section>
+
+<footer class="band" style="padding-block:24px"><div class="wrap">
+  <p>Read from main.swift on December 7, 2026, as committed alongside this page (docs/motion-field-guide.html). Line numbers move as the file changes. Spring curves use SwiftUI's mapping: natural frequency 2π / response, damping ratio = damping fraction, unit mass. Overshoot and settle times are computed in this page from those two numbers.</p>
+</div></footer>
+
+<script>
+{
+const S=[ // name, what it moves, line(s), response, dampingFraction
+['Notch opens and closes','The single panel grows out of the notch and folds back into it.','2572',.38,.86],
+['Split view opens','Recent and Earlier spring apart and down, also when a 7th file splits the single panel.','2573',.55,.62],
+['Split view closes','The panels fold back into the notch, also when they merge into the single panel.','2574',.40,.86],
+['A file arrives','The tile list makes room for a new file.','195',.50,.60],
+['The list changes','Tiles close up after files leave or reorder.','196',.42,.82],
+['Arrival pulse','Wings slide out of the closed notch with the new file’s icon.','2641',.45,.62],
+['Pulse folds away','The wings tuck back in after two seconds.','4147',.40,.85],
+['Drop box appears','The save box drops in while a file is dragged.','2644',.35,.75],
+['Download wings','Progress wings appear while a file downloads.','2645',.45,.70],
+['Drop card lifts','The big drop target grows 3% under a dragged file.','1469',.30,.60],
+['Format well under a file','A converter well swells under a dragged file.','2149',.22,.75],
+['Trash portal','The trash opens into a portal, and closes again.','2483',.35,.55],
+['Trash under a file','The trash grows under a dragged file.','2489',.30,.50],
+['Trash kick','The bubble tips and swells as the file lands.','4160',.18,.40],
+['Trash rocks back','Then it rocks back upright.','4161',.35,.45],
+['Teleport portals open','A portal opens in Earlier, then one in Recent.','4281, 4284',.25,.60],
+['Teleported file pops out','The file lands in its Recent slot.','4286',.34,.58],
+['Earlier closes the gap','Files left in Earlier slide up after a teleport.','4297',.45,.80]];
+const E=[ // name, kind, duration, delay, line(s)
+['Split panel files fade in','out',.24,.12,'2415'],['Split panel files fade out','in',.10,0,'2415'],['Single grid fades in after a merge','out',.20,.10,'2663'],
+['Previews swap in','out',.20,0,'252'],['Save target ring','out',.15,0,'2642'],['Converter shows or hides','out',.15,0,'2643'],
+['Zip actions on hover','out',.15,0,'1917'],['Zip button hover','out',.12,0,'2031'],['Stale tile greys out','out',.30,0,'1920'],
+['Format well usable','out',.15,0,'2150'],['Format well busy','out',.18,0,'2151'],['Progress ring fills','out',.40,0,'1294'],
+['Download bar fills','out',.40,0,'1422'],['System stat bars fill','out',.40,0,'3112'],['Crumple starts','out',.12,.02,'4157'],
+['Crumple spirals in','in',.16,.14,'4158'],['Crumple drops in','in',.16,.30,'4159'],['Teleport: file zips in','in',.15,.12,'4282'],
+['Teleport: first portal closes','out',.12,.25,'4283'],['Teleport: second portal closes','in',.15,.53,'4287'],['Teleport: name fades in','out',.20,.55,'4289'],
+['Unzipped file appears','out',.10,0,'4422, 4427'],['Unzip leftovers appear','out',.15,0,'4434'],['Converted file appears','out',.15,0,'4558'],['Converted file appears, late','out',.10,0,'4569']];
+const sp=(r,z)=>{const w=2*Math.PI/r,wd=w*Math.sqrt(1-z*z);return t=>t<=0?0:1-Math.exp(-z*w*t)*(Math.cos(wd*t)+z*w/wd*Math.sin(wd*t))};
+const bez=(x1,y1,x2,y2)=>{const B=(a,b,u)=>3*a*u*(1-u)**2+3*b*u*u*(1-u)+u**3;return x=>{if(x<=0)return 0;if(x>=1)return 1;let lo=0,hi=1,u=.5;for(let i=0;i<30;i++){u=(lo+hi)/2;if(B(x1,x2,u)<x)lo=u;else hi=u}return B(y1,y2,u)}};
+const EO=bez(0,0,.58,1),EI=bez(.42,0,1,1);
+const stats=f=>{let over=0,t90=0,settle=0;for(let i=0;i<=3000;i++){const t=i/1000,v=f(t);over=Math.max(over,v-1);if(!t90&&v>=.9)t90=t;if(Math.abs(v-1)>.02)settle=t}return{over:Math.max(0,over),t90,settle}};
+const springs=S.map(([n,w,l,r,z],i)=>{const f=sp(r,z);return{i,n,w,l,r,z,f,trash:n.startsWith('Trash'),code:`.spring(response: ${r}, dampingFraction: ${z})`,...stats(f)}});
+const eases=E.map(([n,k,d,dl,l],i)=>{const g=k==='out'?EO:EI;return{i,n,k,d,dl,l,f:t=>g((t-dl)/d),code:`${k==='out'?'.easeOut':'.easeIn'}(duration: ${d})${dl?`.delay(${dl})`:''}`,over:0,t90:0,settle:dl+d}});
+eases.forEach(e=>{for(let i=0;i<=3000;i++){if(e.f(i/1000)>=.9){e.t90=i/1000;break}}});
+const ms=t=>Math.round(t*1000)+' ms',pc=x=>(x*100).toFixed(x<.1?1:0)+'%';
+const sites=[...springs,...eases].reduce((a,c)=>a+c.l.split(',').length,0)+0;
+const calm=springs.filter(s=>s.z>=.8),trash=springs.filter(s=>s.trash),split=springs[1];
+const lo=Math.min(...calm.map(s=>s.settle)),hi=Math.max(...calm.map(s=>s.settle));
+const cap=x=>x.charAt(0).toUpperCase()+x.slice(1),low=n=>/^(Earlier|Recent)\b/.test(n)?n:n.charAt(0).toLowerCase()+n.slice(1),word=n=>['zero','one','two','three','four','five','six','seven','eight','nine'][n]||n;
+const byOver=[...springs].sort((a,b)=>b.over-a.over);
+const topTrash=byOver.slice(0,4).every(s=>s.trash);
+document.getElementById('lead').textContent=`Downloads Notch times its motion with ${sites} curves. The ${word(calm.length)} calm springs that open, close and rearrange things all settle within ${ms(lo)} to ${ms(hi)} and overshoot by ${pc(Math.max(...calm.map(s=>s.over)))} at most. ${topTrash?'The four bounciest springs all belong to the trash can':'The bounciest springs mostly belong to the trash can'}, swinging up to ${pc(byOver[0].over)} past their target.`;
+document.getElementById('nCalm').textContent=`${cap(calm.map(s=>low(s.n)).join(', '))}: damping fractions from ${Math.min(...calm.map(s=>s.z))} to ${Math.max(...calm.map(s=>s.z))}, responses from ${Math.min(...calm.map(s=>s.r))} to ${Math.max(...calm.map(s=>s.r))} s, and settled within ${Math.round((hi-lo)*1000)} ms of each other. Different code paths, one feel: anything that rearranges the interface lands without a wobble.`;
+document.getElementById('nSplit').textContent=`The split view opening is the biggest move on screen and the one panel spring tuned loose: ${pc(split.over)} overshoot, settled in ${ms(split.settle)}${springs.every(s=>s.settle<=split.settle)?`, the slowest of all ${springs.length} springs`:''}. The closing spring is the calm one, so the panels arrive with a little life and leave without any.`;
+document.getElementById('nTrash').textContent=`${cap(trash.map(s=>low(s.n)).join(', '))}: overshoots from ${pc(Math.min(...trash.map(s=>s.over)))} to ${pc(Math.max(...trash.map(s=>s.over)))}. The kick is also the fastest spring in the app (response ${trash.find(s=>s.n==='Trash kick').r} s), so a deleted file gets a snap the rest of the interface never uses.`;
+let sel=springs[1],hov=null,slow=false;
+const svg=document.getElementById('scope'),T1=.7,V0=-.06,V1=1.32;
+const draw=()=>{const W=svg.clientWidth,H=svg.clientHeight,L=W<520?36:58,R=14,Tp=10,Bm=30,pw=W-L-R,ph=H-Tp-Bm;
+  const X=t=>L+t/T1*pw,Y=v=>Tp+(V1-v)/(V1-V0)*ph;let o='';
+  for(let k=0;k<=7;k++){const x=X(k/10);o+=`<line x1="${x}" x2="${x}" y1="${Tp}" y2="${Tp+ph}" stroke="#162026"/>`;if(W>=520||k%2===0)o+=`<text x="${x}" y="${H-8}" text-anchor="middle">${k?(k/10).toFixed(1)+' s':'0'}</text>`}
+  o+=`<rect x="${L}" y="${Y(1.02)}" width="${pw}" height="${Y(.98)-Y(1.02)}" fill="#59d9ff" opacity=".07"/>`;
+  [[0,'start'],[.5,'half'],[1,'target']].forEach(([v,l])=>{o+=`<line x1="${L}" x2="${L+pw}" y1="${Y(v)}" y2="${Y(v)}" stroke="${v===1?'#2c3d46':'#162026'}"/>`;if(W>=520||v!==.5)o+=`<text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${W<520&&v===1?'1':W<520?'0':l}</text>`});
+  const path=f=>{let d='';for(let i=0;i<=160;i++){const t=i/160*T1;d+=(i?'L':'M')+X(t).toFixed(1)+','+Y(f(t)).toFixed(1)}return d};
+  springs.forEach(s=>{if(s===sel||s===hov)return;o+=`<path d="${path(s.f)}" fill="none" stroke="${s.trash?'#ffd659':'#5d6f79'}" stroke-width="1.4" opacity="${s.trash?.7:.45}"/>`});
+  if(hov&&hov!==sel)o+=`<path d="${path(hov.f)}" fill="none" stroke="#e9eff3" stroke-width="2" opacity=".85"/>`;
+  o+=`<path d="${path(sel.f)}" fill="none" stroke="#59d9ff" stroke-width="3"/>`;
+  if(sel.settle<=T1)o+=`<circle cx="${X(sel.settle)}" cy="${Y(sel.f(sel.settle))}" r="4.5" fill="#59d9ff"/><text x="${Math.min(X(sel.settle)+8,W-R-70)}" y="${Y(1.02)-8}">settled</text>`;
+  svg.innerHTML=o;svg._m={L,pw,Tp,ph,X,Y}};
+const scopeRO=new ResizeObserver(draw);scopeRO.observe(svg);
+const nearest=e=>{const m=svg._m;if(!m)return null;const r=svg.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;const t=(px-m.L)/m.pw*T1;if(t<0||t>T1)return null;let best=null,bd=22;springs.forEach(s=>{const d=Math.abs(m.Y(s.f(t))-py);if(d<bd){bd=d;best=s}});return best};
+svg.addEventListener('pointermove',e=>{const n=nearest(e);if(n!==hov){hov=n;draw()}});
+svg.addEventListener('pointerleave',()=>{hov=null;draw()});
+svg.addEventListener('click',e=>{const n=nearest(e);if(n)pick(n)});
+const rank=document.getElementById('rank');
+rank.innerHTML=`<div class="row head"><span>Spring, line in main.swift, response and damping</span><span>Overshoot</span><span></span><span class="num">Settled</span></div>`+byOver.map(s=>`<button class="row" type="button" data-s="${s.i}"><span>${s.n}<small>Line ${s.l}, response ${s.r} s, damping ${s.z}</small></span><span class="bar${s.trash?' gold':''}"><i style="width:${(s.over/byOver[0].over*100).toFixed(1)}%"></i></span><span class="num">${pc(s.over)}</span><span class="num">${ms(s.settle)}</span></button>`).join('');
+rank.addEventListener('click',e=>{const b=e.target.closest('[data-s]');if(b)pick(springs[+b.dataset.s])});
+const tb=document.getElementById('eases');
+tb.innerHTML=eases.map(e=>`<tr class="pick" data-e="${e.i}" tabindex="0"><td>${e.n}</td><td>Ease ${e.k}</td><td class="n">${ms(e.d)}</td><td class="n">${e.dl?ms(e.dl):'at once'}</td><td class="n">${e.l}</td></tr>`).join('');
+const pe=e=>{const r=e.target.closest('[data-e]');if(r)pick(eases[+r.dataset.e])};
+tb.addEventListener('click',pe);tb.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pe(e)}});
+const K={nb:sp(.38,.86),so:sp(.55,.62),sc:sp(.40,.86),tp:sp(.35,.55),tk:sp(.18,.40),tr:sp(.35,.45),po:sp(.25,.60),pop:sp(.34,.58),gap:sp(.45,.80)};
+const sd=f=>stats(f).settle;
+const Q=[['A 7th file splits the panel','Feature 26, today',[['Notch folds up',K.nb,0],['Old grid fades, held still',K.nb,0],['Panels spring apart',K.so,0],['Panel files fade in',.24,.12]]],
+['Back to 6 files merges it','Feature 27, today',[['Panels slide together',K.sc,0],['Notch grows',K.nb,0],['Panel files fade out',.10,0],['Single grid fades in',.20,.10]]],
+['A file crumples into the trash','The trash springs, in order',[['Portal opens',K.tp,0,1],['Crumple starts',.12,.02],['Spirals in',.16,.14],['Drops in',.16,.30],['Bubble kicks',K.tk,.46,1],['Rocks back',K.tr,.60,1],['Portal closes',K.tp,.70,1]]],
+['A file teleports into Recent','Earlier to Recent after a Recent file leaves',[['First portal opens',K.po,.02],['File zips in',.15,.12],['First portal closes',.12,.25],['Second portal opens',K.po,.25],['Earlier closes the gap',K.gap,.30],['File pops out',K.pop,.34],['Second portal closes',.15,.53],['Name fades in',.20,.55]]]];
+const span=1;
+document.getElementById('seqs').innerHTML=Q.map(([t,s,steps])=>`<div class="panel seq"><h3>${t}</h3><div class="sub">${s}</div>${steps.map(([l,c,at,g])=>{const isS=typeof c==='function',d=isS?sd(c):c;return`<div class="gl"><span>${l}</span><span class="t"><i class="${isS?(g?'g':''):'e'}" style="left:${(at/span*100).toFixed(2)}%;width:${(Math.min(d,span-at)/span*100).toFixed(2)}%" title="${l}: starts ${ms(at)}, ${isS?'settles':'runs'} ${ms(d)}"></i></span></div>`}).join('')}<div class="axis"><span></span><div><span style="left:0">0</span><span style="left:50%">0.5 s</span><span style="left:100%">1 s</span></div></div></div>`).join('');
+const C=[['Ease.out','Cubic, fast then soft','Rings and icons growing, labels rising',x=>1-(1-x)**3],['Ease.inn','Cubic, slow then fast','Halves falling away, fades out',x=>x**3],['Ease.inOut','Cubic, soft both ends','Files flying along their arcs',x=>x<.5?4*x**3:1-((-2*x+2)**3)/2],['Ease.back','Overshoots about 10%','Pops out of a well or a zip',x=>1+2.70158*(x-1)**3+1.70158*(x-1)**2]];
+document.getElementById('curves').innerHTML=C.map(([n,a,b,f])=>{let d='';for(let i=0;i<=60;i++){const x=i/60;d+=(i?'L':'M')+(8+x*104).toFixed(1)+','+(70-f(x)*52).toFixed(1)}return`<div class="panel"><svg viewBox="0 0 120 80" aria-hidden="true"><line x1="8" x2="112" y1="18" y2="18" stroke="#2c3d46"/><line x1="8" x2="112" y1="70" y2="70" stroke="#162026"/><path d="${d}" fill="none" stroke="#9e66ff" stroke-width="2.5"/></svg><b>${n}</b><span>${a}</span><span>${b}</span></div>`}).join('');
+const notch=document.getElementById('notch'),stage=notch.parentElement,rm=matchMedia('(prefers-reduced-motion: reduce)');
+let raf=0;
+const play=()=>{cancelAnimationFrame(raf);const Wd=stage.clientWidth,w0=Math.min(120,Wd*.3),w1=Wd*.82,h0=14,h1=132,f=sel.f,end=Math.max(sel.settle,.3)+.15,k=slow?4:1;
+  const set=v=>{notch.style.width=(w0+(w1-w0)*v)+'px';notch.style.height=Math.max(6,h0+(h1-h0)*v)+'px';notch.style.borderRadius=`0 0 ${10+8*Math.min(1,Math.max(0,v))}px ${10+8*Math.min(1,Math.max(0,v))}px`};
+  if(rm.matches){set(1);return}set(0);const t0=performance.now()+220;
+  const step=now=>{const t=Math.max(0,(now-t0)/1000/k);set(f(t));if(t<end)raf=requestAnimationFrame(step);else set(1)};raf=requestAnimationFrame(step)};
+const pick=s=>{sel=s;hov=null;draw();
+  document.getElementById('rName').textContent=s.n;document.getElementById('rWhat').textContent=s.w||(s.k==='out'?'Ease out: starts fast, lands softly.':'Ease in: starts slowly, leaves quickly.');
+  document.getElementById('rCode').textContent=`${s.code}  // main.swift ${s.l}`;
+  document.getElementById('rOver').textContent=pc(s.over);document.getElementById('r90').textContent=ms(s.t90);
+  document.getElementById('rSettle').textContent=ms(s.settle);document.getElementById('rSettleL').textContent=s.k?'finished':'settled (2%)';
+  document.querySelectorAll('.row[data-s]').forEach(b=>b.classList.toggle('on',!s.k&&+b.dataset.s===s.i));
+  document.querySelectorAll('tr[data-e]').forEach(r=>r.classList.toggle('on',!!s.k&&+r.dataset.e===s.i));play()};
+document.getElementById('play').addEventListener('click',play);
+document.getElementById('slow').addEventListener('click',e=>{slow=!slow;e.currentTarget.setAttribute('aria-pressed',slow);play()});
+pick(sel);
+}
+</script>
+</body>
+</html>
