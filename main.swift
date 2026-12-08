@@ -6,6 +6,13 @@ import CoreWLAN
 import CoreLocation
 import Carbon.HIToolbox
 import AVFoundation
+import QuickLookThumbnailing
+
+/// DN_SLOWMO=<n> plays the effects n times slower, for recording them frame by frame.
+let slowmo = Double(ProcessInfo.processInfo.environment["DN_SLOWMO"] ?? "") ?? 1
+extension Animation {
+    var slowed: Animation { slowmo == 1 ? self : speed(1 / slowmo) }
+}
 
 // MARK: - Log (~/Library/Logs/DownloadsNotch.log)
 
@@ -87,6 +94,13 @@ final class DownloadsModel: ObservableObject {
     private var pending: DispatchWorkItem?
     private var progressTimer: Timer?
     private var iconCache: [URL: NSImage] = [:]
+    // Finder style previews (the photo, a PDF's first page, a video frame) for the tiles.
+    // The file type icon shows until one is ready, and stays for files that have no preview.
+    private var thumbs: [URL: NSImage] = [:]
+    private var thumbStamp: [URL: Date] = [:]   // file version each preview (or failed try) was made for
+    private var stamps: [URL: Date] = [:]       // current version (modification date) of each file in Downloads
+    private var thumbPublish: DispatchWorkItem?
+    static let thumbSide: CGFloat = 64
 
     static let partialExts: Set<String> = ["crdownload", "download", "part", "partial", "opdownload", "tmp"]
 
@@ -148,11 +162,13 @@ final class DownloadsModel: ObservableObject {
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
 
+        var newStamps: [URL: Date] = [:]
         let newItems: [DownloadItem] = urls.map { url in
             let v = try? url.resourceValues(forKeys: Set(keys))
             let ext = url.pathExtension.lowercased()
             let partial = Self.partialExts.contains(ext)
             let isFolder = (v?.isDirectory ?? false) && !(v?.isPackage ?? false) && !partial
+            if !partial && !isFolder { newStamps[url] = v?.contentModificationDate ?? .distantPast }
             let name = partial ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
             let size: Int64? = isFolder ? nil : (v?.totalFileSize ?? v?.fileSize).map(Int64.init)
             let added = v?.addedToDirectoryDate ?? v?.contentModificationDate ?? .distantPast
@@ -166,14 +182,18 @@ final class DownloadsModel: ObservableObject {
         }
         .sorted { $0.date > $1.date }
 
+        // Drop previews of files that changed (a conversion can reuse the name) or left.
+        stamps = newStamps
+        for (u, s) in thumbStamp where newStamps[u] != s { thumbStamp[u] = nil; thumbs[u] = nil }
+
         // Animate changes so remaining tiles glide into place when one is removed or added.
         // A newly arrived file gets a bouncier spring so it drops in.
         let oldIDs = Set(items.map(\.id))
         let arrived = loadedOnce && newItems.contains { !$0.isPartial && !oldIDs.contains($0.id) }
         if newItems != items {
             willChange?(items, newItems)
-            withAnimation(arrived ? .spring(response: 0.5, dampingFraction: 0.6)
-                                  : .spring(response: 0.42, dampingFraction: 0.82)) { items = newItems }
+            withAnimation((arrived ? Animation.spring(response: 0.5, dampingFraction: 0.6)
+                                   : .spring(response: 0.42, dampingFraction: 0.82)).slowed) { items = newItems }
         }
         loadedOnce = true
 
@@ -188,10 +208,51 @@ final class DownloadsModel: ObservableObject {
     }
 
     func icon(for url: URL) -> NSImage {
+        if let t = thumbs[url] { return t }
+        if let stamp = stamps[url], thumbStamp[url] != stamp { makeThumb(url, stamp: stamp) }
         if let cached = iconCache[url] { return cached }
         let img = NSWorkspace.shared.icon(forFile: url.path)
         iconCache[url] = img
         return img
+    }
+
+    /// Ask Quick Look for the preview Finder shows, once per version of the file.
+    private func makeThumb(_ url: URL, stamp: Date) {
+        thumbStamp[url] = stamp
+        let side = Self.thumbSide
+        let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side),
+                                               scale: NSScreen.screens.map(\.backingScaleFactor).max() ?? 2,
+                                               representationTypes: .thumbnail)
+        req.iconMode = true   // Finder's look: a border on photos, a page edge on documents
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { [weak self] rep, _ in
+            guard let img = rep?.nsImage, img.size.width > 0, img.size.height > 0 else { return }   // no preview: keep the icon
+            let square = Self.squared(img, side: side)
+            DispatchQueue.main.async {
+                guard let self, self.stamps[url] == stamp else { return }   // changed or gone meanwhile
+                self.thumbs[url] = square
+                self.publishThumbs()
+            }
+        }
+    }
+
+    /// Previews are rarely square; center them on a square canvas so every icon frame keeps their shape.
+    static func squared(_ img: NSImage, side: CGFloat) -> NSImage {
+        let k = min(side / img.size.width, side / img.size.height)
+        let w = img.size.width * k, h = img.size.height * k
+        return NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
+            img.draw(in: NSRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h)); return true
+        }
+    }
+
+    /// Redraw once for a burst of finished previews, not once per file.
+    private func publishThumbs() {
+        guard thumbPublish == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.thumbPublish = nil
+            withAnimation(.easeOut(duration: 0.2)) { self?.objectWillChange.send() }
+        }
+        thumbPublish = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
     }
 
     func open(_ item: DownloadItem) { NSWorkspace.shared.open(item.url); markTouched(item.url) }
@@ -232,20 +293,61 @@ final class DownloadsModel: ObservableObject {
     /// Copy a file dropped on the notch into Downloads. The original stays where it was.
     func importFile(_ url: URL) {
         let src = (url as NSURL).filePathURL ?? url
-        guard !isInFolder(src) else { return }
+        guard !isInFolder(src) else { log("save: skipped \(src.lastPathComponent), already in Downloads"); return }
         let dest = Self.freeURL(in: folder, for: src.lastPathComponent)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try FileManager.default.copyItem(at: src, to: dest); log("saved \(src.path) -> \(dest.lastPathComponent)")
-                UndoStack.shared.push("copy in \(dest.lastPathComponent)") {
-                    guard FileManager.default.fileExists(atPath: dest.path) else { return false }
-                    NSWorkspace.shared.recycle([dest]) { [weak self] _, _ in self?.reload() }
-                    return true
-                }
+                self.pushCopyUndo(dest)
             }
             catch { log("save failed \(src.path): \(error)") }
         }
     }
+
+    /// Cmd+Z for a file copied in by a drop: it goes to the Trash.
+    private func pushCopyUndo(_ dest: URL) {
+        UndoStack.shared.push("copy in \(dest.lastPathComponent)") { [weak self] in
+            guard FileManager.default.fileExists(atPath: dest.path) else { return false }
+            NSWorkspace.shared.recycle([dest]) { _, _ in self?.reload() }
+            return true
+        }
+    }
+
+    /// A drag item that promises its file instead of handing it over (the screenshot thumbnail does this).
+    static func isPromise(_ item: NSPasteboardItem) -> Bool {
+        item.types.contains(.init("com.apple.pasteboard.promised-file-content-type"))
+            || item.types.contains(.init("com.apple.NSFilePromiseItemMetaData"))
+    }
+
+    /// Save a promised drag item into Downloads, right now, while the drag is still alive.
+    /// The promise itself can't be collected from a SwiftUI drop (AppKit only allows it inside its own drop call,
+    /// and throws anywhere else), but the screenshot thumbnail also carries a link to a temporary copy of the file
+    /// and the picture's data. Copy the file if it is there, else write the picture. False if neither worked,
+    /// so the drop is refused and the screenshot stays with macOS instead of vanishing.
+    func saveDragged(_ item: NSPasteboardItem) -> Bool {
+        let fm = FileManager.default
+        let suggested = (item.string(forType: .init("com.apple.pasteboard.promised-suggested-file-name"))
+            ?? item.string(forType: .init("com.apple.pasteboard.promised-file-name")))?
+            .replacingOccurrences(of: "/", with: "-")
+        if let s = item.string(forType: .fileURL), let raw = URL(string: s), raw.isFileURL {
+            let src = (raw as NSURL).filePathURL ?? raw
+            if isInFolder(src) { log("save: \(src.lastPathComponent) is already in Downloads"); return true }
+            if fm.fileExists(atPath: src.path) {
+                let dest = Self.freeURL(in: folder, for: src.lastPathComponent)
+                do { try fm.copyItem(at: src, to: dest); log("saved dragged \(src.path) -> \(dest.lastPathComponent)"); pushCopyUndo(dest); return true }
+                catch { log("save failed (dragged \(src.path)): \(error)") }
+            } else { log("save: dragged file \(src.path) is not there, trying the picture data") }
+        }
+        let png = item.data(forType: .png)
+            ?? item.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+        guard let png else { log("save failed (promise \(suggested ?? "?")): no file and no picture in the drag"); return false }
+        var name = suggested ?? "Screenshot \(Self.stampFormatter.string(from: Date())).png"
+        if (name as NSString).pathExtension.lowercased() != "png" { name = (name as NSString).deletingPathExtension + ".png" }
+        let dest = Self.freeURL(in: folder, for: name)
+        do { try png.write(to: dest, options: .withoutOverwriting); log("saved dragged picture -> \(dest.lastPathComponent)"); pushCopyUndo(dest); return true }
+        catch { log("save failed (picture \(name)): \(error)"); return false }
+    }
+    static let stampFormatter: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"; return f }()
     func openTrash() {
         if let t = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first {
             NSWorkspace.shared.open(t)
@@ -949,6 +1051,8 @@ final class NotchState: ObservableObject {
     @Published var teleporting: Set<URL> = []   // left tiles hidden until the file arrives
     @Published var rightHidden: Set<URL> = []   // right tiles hidden once the file has left
     @Published var frozenRight: [DownloadItem]? // right panel held still while a teleport plays
+    @Published var frozenSingle: [DownloadItem]?   // the single panel's files, held still while it splits
+    @Published var merging = false              // the split panels are sliding back into the single panel
     var activeTeleports = 0
     @Published var teleports: [Teleport] = []
     @Published var pulse: Pulse?                // notch briefly widens: a file arrived, or all clean
@@ -1374,17 +1478,37 @@ struct SaveDrop: DropDelegate {
     func validateDrop(info: DropInfo) -> Bool {
         state.draggingURL == nil && info.hasItemsConforming(to: [.fileURL])
     }
-    func dropEntered(info: DropInfo) { state.saveTargeted = true }
-    func dropExited(info: DropInfo) { state.saveTargeted = false }
+    func dropEntered(info: DropInfo) {
+        state.saveTargeted = true
+        log("save drop: entered, accepts \(validateDrop(info: info)) (tile drag \(state.draggingURL != nil), file \(info.hasItemsConforming(to: [.fileURL])))")
+    }
+    func dropExited(info: DropInfo) { state.saveTargeted = false; log("save drop: left without dropping") }
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
     func performDrop(info: DropInfo) -> Bool {
         state.saveTargeted = false
-        for p in info.itemProviders(for: [.fileURL]) {
-            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        // Read the drag itself, item by item. Promised items (the screenshot thumbnail) are saved now, while
+        // the drag still holds them; plain files are copied as before.
+        let pb = NSPasteboard(name: .drag)
+        let items = pb.pasteboardItems ?? []
+        log("save drop: \(items.count) item(s), types \(pb.types?.map(\.rawValue) ?? [])")
+        if !items.isEmpty {
+            var took = false
+            for item in items {
+                if DownloadsModel.isPromise(item) { if model.saveDragged(item) { took = true } }
+                else if let s = item.string(forType: .fileURL), let u = URL(string: s), u.isFileURL { model.importFile(u); took = true }
+            }
+            if !took { log("save drop: nothing saved, drop refused") }
+            return took
+        }
+        let providers = info.itemProviders(for: [.fileURL])
+        guard !providers.isEmpty else { log("save drop: nothing readable"); return false }
+        for p in providers {
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, err in
                 var url: URL?
                 if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
                 else if let u = item as? URL { url = u }
                 if let url { DispatchQueue.main.async { model.importFile(url) } }
+                else { log("save drop: could not read file (\(String(describing: err)))") }
             }
         }
         return true
@@ -2263,28 +2387,32 @@ struct SplitPanel: View {
     let showButtons: Bool
     let hidden: Set<URL>
     let open: Bool
+    var parkedIn: CGSize? = nil  // closed while the single panel is open: sit under it as one of its halves
     let notch: CGSize
     let side: CGFloat            // -1 left, +1 right
     @ObservedObject var model: DownloadsModel
     @ObservedObject var state: NotchState
 
-    // Closed, each panel is one half of the notch. Open, it springs out and down into place.
+    // Closed, each panel is one half of the notch, or of the single panel while that is open (a hair
+    // smaller, with rounder outer corners, so no edge shows past it). Open, it springs out and down into place.
     var body: some View {
-        let w = open ? Layout.panelWidth : notch.width / 2
-        let h = open ? Layout.panelHeight : notch.height
-        let x = open ? side * (Layout.panelWidth + Layout.panelGap) / 2 : side * notch.width / 4
+        let parked = open ? nil : parkedIn
+        let w = open ? Layout.panelWidth : parked.map { $0.width / 2 - 1 } ?? notch.width / 2
+        let h = open ? Layout.panelHeight : parked.map { $0.height - 1 } ?? notch.height
+        let x = open ? side * (Layout.panelWidth + Layout.panelGap) / 2 : side * (parked?.width ?? notch.width) / 4
         let y = open ? notch.height + Layout.panelTopGap : 0
         let top: CGFloat = open ? 22 : 0
-        let bottom: CGFloat = open ? 22 : 10
-        let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
-                                           bottomTrailingRadius: bottom, topTrailingRadius: top,
+        let outer: CGFloat = open ? 22 : parked != nil ? 24 : 10
+        let inner: CGFloat = open ? 22 : parked != nil ? 0 : 10   // the halves meet along a straight seam
+        let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: side < 0 ? outer : inner,
+                                           bottomTrailingRadius: side < 0 ? inner : outer, topTrailingRadius: top,
                                            style: .continuous)
         return content
             .frame(width: Layout.panelWidth, height: Layout.panelHeight, alignment: .top)
             .opacity(open ? 1 : 0)
             .blur(radius: open ? 0 : 6)
             .scaleEffect(open ? 1 : 0.94, anchor: .top)
-            .animation(open ? .easeOut(duration: 0.24).delay(0.12) : .easeIn(duration: 0.1), value: open)
+            .animation((open ? Animation.easeOut(duration: 0.24).delay(0.12) : .easeIn(duration: 0.1)).slowed, value: open)
             .frame(width: w, height: h, alignment: .top)
             .background(shape.fill(Color.black))
             .overlay(shape.strokeBorder(state.saveTargeted && open ? Palette.cyan : Color.white.opacity(open ? 0.08 : 0),
@@ -2441,9 +2569,9 @@ struct NotchView: View {
     @ObservedObject var todos: TodoStore
     let notch: CGSize
 
-    static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
-    static let splitOpen = Animation.spring(response: 0.55, dampingFraction: 0.62)    // loose, a little overshoot
-    static let splitClose = Animation.spring(response: 0.4, dampingFraction: 0.86)    // settles without wobble
+    static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86).slowed
+    static let splitOpen = Animation.spring(response: 0.55, dampingFraction: 0.62).slowed    // loose, a little overshoot
+    static let splitClose = Animation.spring(response: 0.4, dampingFraction: 0.86).slowed    // settles without wobble
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -2507,8 +2635,9 @@ struct NotchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .coordinateSpace(name: "notch")
         .onPreferenceChange(TileFramesKey.self) { state.tileFrames = $0 }
-        .animation(Self.spring, value: state.expanded)
+        // Split before expanded: when the single panel splits both change, and the inner (split) spring wins.
         .animation(state.split ? Self.splitOpen : Self.splitClose, value: state.split)
+        .animation(Self.spring, value: state.expanded)
         .animation(.spring(response: 0.45, dampingFraction: 0.62), value: state.pulse)
         .animation(.easeOut(duration: 0.15), value: state.saveTargeted)
         .animation(.easeOut(duration: 0.15), value: state.showConverter)   // turned on or off from the ... menu
@@ -2530,7 +2659,9 @@ struct NotchView: View {
         let saving = state.saveTargeted && state.expanded
         return VStack(spacing: 0) {
             if state.expanded {
-                notchContent.transition(.opacity)
+                // Merging from the split: the grid waits for the panels' files to fade, then shows as the halves meet.
+                notchContent.transition(state.merging ? .opacity.animation(Animation.easeOut(duration: 0.2).delay(0.1).slowed)
+                                                      : .opacity)
             } else if let p = state.pulse {
                 PulseWings(pulse: p, height: notch.height).transition(.opacity)
             } else if downloading, let first = downloads.first {
@@ -2548,17 +2679,21 @@ struct NotchView: View {
         .shadow(color: (pulsing ? Palette.cyan : .black).opacity(state.expanded ? 0.45 : pulsing ? 0.35 : 0),
                 radius: 14, y: pulsing ? 2 : 6)
         .onDrop(of: [.fileURL], delegate: SaveDrop(model: model, state: state))
+        .animation(Self.spring, value: state.expanded)   // its own spring, also when the split panels take over
     }
 
     var splitPanels: some View {
         let recent = Array(model.items.prefix(Layout.perPanel))
         let earlier = state.frozenRight ?? Array(model.items.dropFirst(Layout.perPanel))
+        // While the single panel is open, the two panels wait underneath it as its left and right halves,
+        // so when a 7th file makes it split, the halves slide apart and grow into Recent and Earlier.
+        let parked = state.expanded ? Layout.notchExpanded(notch) : nil
         return ZStack(alignment: .top) {
             SplitPanel(title: "Recent", count: recent.count, items: recent, scrolls: false,
-                       showButtons: false, hidden: state.teleporting, open: state.split, notch: notch, side: -1,
+                       showButtons: false, hidden: state.teleporting, open: state.split, parkedIn: parked, notch: notch, side: -1,
                        model: model, state: state)
             SplitPanel(title: "Earlier", count: earlier.count, items: earlier, scrolls: true,
-                       showButtons: true, hidden: state.rightHidden, open: state.split, notch: notch, side: 1,
+                       showButtons: true, hidden: state.rightHidden, open: state.split, parkedIn: parked, notch: notch, side: 1,
                        model: model, state: state)
         }
     }
@@ -2596,7 +2731,7 @@ struct NotchView: View {
                 Spacer()
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    TileGrid(items: model.items, model: model, state: state)
+                    TileGrid(items: state.frozenSingle ?? model.items, model: model, state: state)
                 }
                 .frame(height: Layout.gridHeight)
                 .padding(.horizontal, 12)
@@ -3630,6 +3765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var outsideSince: Date?
     var waitForLeave = false          // after closing, the pointer must leave the notch before it reopens
     var clickMonitor: Any?
+    var holdAfterMerge = false        // merged from the split view: stays open like the split did until the pointer visits it
     var keyMonitor: Any?
     var previewing = false
     var lastTrashSound = Date.distantPast
@@ -3686,6 +3822,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let first = todos.items.first(where: { !$0.done }) { state.editingTodo = first.line }
             case "pulse": showPulse(Pulse(kind: .arrival, icon: model.items.first.map { model.icon(for: $0.url) }))
             case "clean": showPulse(Pulse(kind: .clean, icon: nil))
+            case "openclose":                  // opens the single panel a moment after launch, then closes it (for recordings)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.setExpanded(true) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1 + 1.2 * slowmo) { self.setExpanded(false) }
+            case "grow":                       // with DN_FOLDER (6 files): opens the single panel, copies DN_GROW_FILE in, splits
+                setExpanded(true)
+                Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.growToSplitIfNeeded() }
+                if let f = ProcessInfo.processInfo.environment["DN_GROW_FILE"] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1 + 0.8 * slowmo) {   // once the panel has opened
+                        let src = URL(fileURLWithPath: f)
+                        try? FileManager.default.copyItem(at: src, to: self.model.folder.appendingPathComponent(src.lastPathComponent))
+                    }
+                }
+            case "shrink":                     // with DN_FOLDER (7 files): opens the split, removes one file, merges
+                openSplit()
+                removeClickMonitor()           // a recording: clicks in other apps should not close it
+                NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: panel)
+                Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.shrinkToSingleIfNeeded() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1 + 0.8 * slowmo) {   // once the split has opened
+                    let pick = ProcessInfo.processInfo.environment["DN_SHRINK_PICK"] == "newest"
+                        ? self.model.items.first : self.model.items.last   // newest: the Earlier file teleports in first
+                    if let f = pick { try? FileManager.default.removeItem(at: f.url) }
+                }
+            case "savedragged":                // with DN_FOLDER: fake screenshot drag items through saveDragged, results in the log
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dn-shot-\(getpid()).png")
+                let png = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                           hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                    .representation(using: .png, properties: [:])!
+                try? png.write(to: tmp)
+                func fake(_ file: URL?, _ data: Bool) -> NSPasteboardItem {
+                    let it = NSPasteboardItem()
+                    it.setString("public.png", forType: .init("com.apple.pasteboard.promised-file-content-type"))
+                    it.setString("Screenshot test drop.png", forType: .init("com.apple.pasteboard.promised-suggested-file-name"))
+                    if let file { it.setString(file.absoluteString, forType: .fileURL) }
+                    if data { it.setData(png, forType: .png) }
+                    return it
+                }
+                log("savedragged test: file link -> \(model.saveDragged(fake(tmp, true)))")
+                log("savedragged test: missing file, picture only -> \(model.saveDragged(fake(URL(fileURLWithPath: "/nonexistent/x.png"), true)))")
+                log("savedragged test: nothing usable -> \(model.saveDragged(fake(nil, false)))")
+                try? FileManager.default.removeItem(at: tmp)
+                NSApp.terminate(nil)
             case "quicklook":
                 setExpanded(true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -3836,6 +4013,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previewing = false
             if state.split { panel.makeKey() }
         }
+        growToSplitIfNeeded()
+        shrinkToSingleIfNeeded()
         setEscHotKey(state.expanded || state.split)
         if NSEvent.pressedMouseButtons == 0 && (state.dragKinds != nil || state.convertTarget != nil) {
             state.dragKinds = nil            // the drag ended somewhere other than a well
@@ -3845,10 +4024,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Is a file being dragged (from Finder or anywhere)? The drag pasteboard changes when a drag starts.
         let dragPB = NSPasteboard(name: .drag)
         if NSEvent.pressedMouseButtons == 0 {
+            if fileDragging {
+                log("drag: let go at \(Int(mouse.x)),\(Int(mouse.y)), notch \(state.split ? "split" : state.expanded ? "open" : "closed"), "
+                    + "drop box \(state.dragHint ? "shown" : "hidden"), tile drag \(state.draggingURL != nil)")
+            }
             dragBaseline = dragPB.changeCount
             fileDragging = false
         } else if !fileDragging && dragPB.changeCount != dragBaseline {
             fileDragging = dragPB.types?.contains(.fileURL) ?? false
+            if fileDragging {
+                let promised = dragPB.types?.contains(.init("com.apple.pasteboard.promised-file-content-type")) ?? false
+                log("drag: started (\(promised ? "promised file, e.g. screenshot" : "file")), notch \(state.split ? "split" : state.expanded ? "open" : "closed"), tile drag \(state.draggingURL != nil)")
+            }
         }
         let hint = fileDragging && state.draggingURL == nil && (state.expanded || state.split)
         if state.dragHint != hint { state.dragHint = hint }
@@ -3872,6 +4059,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || (state.showStats && statsRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
             || (state.showTodos && todoRect.union(expandedRect.insetBy(dx: 0, dy: 40)).contains(mouse))
             || (state.showConverter && converterRect.union(expandedRect).contains(mouse))
+        if holdAfterMerge {   // just merged from the split: the pointer may be where a split panel was
+            if over { holdAfterMerge = false; removeClickMonitor() }   // from here on, the usual hover rules
+            outsideSince = nil
+            return
+        }
         if over || NSEvent.pressedMouseButtons != 0 {
             outsideSince = nil
         } else if let since = outsideSince {
@@ -3890,6 +4082,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setExpanded(_ on: Bool) {
         outsideSince = nil
         state.draggingURL = nil
+        state.frozenSingle = nil
+        holdAfterMerge = false
+        removeClickMonitor()
         if on { model.reload() }
         state.expanded = on
         panel.ignoresMouseEvents = !on
@@ -3916,6 +4111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func itemsWillChange(old: [DownloadItem], new: [DownloadItem]) {
         teleportIfNeeded(old: old, new: new)
+        // The file that makes it 7 splits the single panel: its grid holds its 6 still and fades,
+        // instead of shuffling to make room; the new file shows up in Recent.
+        if canGrow && old.count <= Layout.perPanel && new.count > Layout.perPanel {
+            state.frozenSingle = old
+            DispatchQueue.main.async { [weak self] in self?.growToSplitIfNeeded() }
+        }
         let oldIDs = Set(old.map(\.id))
         // Files from an unzip have their own effect and sound.
         let arrived = new.filter { !$0.isPartial && !oldIDs.contains($0.id) && !state.unzipHidden.contains($0.id) }
@@ -3925,10 +4126,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !old.isEmpty && new.isEmpty {
             sound("Glass")
-            if state.expanded {
-                state.celebrateAt = Date()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.state.celebrateAt = nil }
-            } else { showPulse(Pulse(kind: .clean, icon: nil)) }
+            if state.expanded { celebrate() }
+            else if !state.split { showPulse(Pulse(kind: .clean, icon: nil)) }   // split: celebrates once it merges
+        }
+    }
+
+    /// Sparkles in the empty single panel.
+    func celebrate() {
+        let at = Date()
+        state.celebrateAt = at
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            if self?.state.celebrateAt == at { self?.state.celebrateAt = nil }
         }
     }
 
@@ -3954,6 +4162,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.state.trashFx = nil }   // portal closes
     }
 
+    /// The single panel holds 6 files. When it is open and a 7th arrives (a drop, a download, an unzip), it splits
+    /// into Recent and Earlier instead of pushing the oldest file out of sight. Waits for the mouse to be let go
+    /// and for unzip and convert effects to land, since those fly to tile positions that move.
+    var canGrow: Bool {
+        state.expanded && !state.split && NSEvent.pressedMouseButtons == 0 && state.draggingURL == nil
+            && state.unzipFx.isEmpty && state.convertFx.isEmpty && model.extracting.isEmpty && model.converting.isEmpty
+    }
+
+    func growToSplitIfNeeded() {
+        guard canGrow, model.items.count > Layout.perPanel else { return }
+        log("grow: \(model.items.count) files, the single panel splits")
+        outsideSince = nil
+        state.expanded = false      // handed over to the split panels, so none of setExpanded(false)'s closing work
+        openSplit()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8 * slowmo) { [weak self] in self?.state.frozenSingle = nil }
+    }
+
+    /// The reverse: the split view is open and files leave (trashed, dragged out, tidied) until 6 or fewer are left.
+    /// The two panels slide back together and become the single panel. Waits for the mouse to be let go and for
+    /// a file flying into Recent or crumpling into the trash to land, so the cause plays out before the merge.
+    var canShrink: Bool {
+        state.split && !state.expanded && NSEvent.pressedMouseButtons == 0 && state.draggingURL == nil
+            && state.activeTeleports == 0 && state.teleporting.isEmpty && (state.trashFx?.phase ?? 3) >= 3
+            && state.unzipFx.isEmpty && state.convertFx.isEmpty && model.extracting.isEmpty && model.converting.isEmpty
+            && !previewVisible
+    }
+
+    func shrinkToSingleIfNeeded() {
+        guard canShrink, model.items.count <= Layout.perPanel else { return }
+        log("shrink: \(model.items.count) files, the split panels merge into one")
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: panel)
+        state.teleports.removeAll()      // any landed teleport's file already sits in its tile
+        state.teleporting.removeAll()
+        state.rightHidden.removeAll()
+        state.frozenRight = nil
+        state.hoveredID = nil
+        state.saveTargeted = false
+        outsideSince = nil
+        // Handed over to the single panel, so none of closeSplit's closing work. The click away monitor stays:
+        // until the pointer visits the single panel, it closes the way the split did.
+        holdAfterMerge = true
+        state.merging = true
+        state.split = false
+        state.expanded = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6 * slowmo) { [weak self] in self?.state.merging = false }
+        panel.makeKey()
+        if model.items.isEmpty { celebrate() }
+    }
+
+    func removeClickMonitor() {
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+    }
+
+    /// A click in another app: closes the split view, or the single panel it just merged into.
+    func clickedAway() {
+        if state.split { closeSplit() }
+        else if holdAfterMerge && state.expanded { setExpanded(false); waitForLeave = true }
+    }
+
     func openSplit() {
         state.draggingURL = nil
         model.reload()
@@ -3961,9 +4228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.split = true
         panel.ignoresMouseEvents = false
         panel.makeKey()   // so Esc reaches us; the panel does not activate the app
+        removeClickMonitor()
+        holdAfterMerge = false
         clickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            self?.closeSplit()
+            self?.clickedAway()
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(panelResigned), name: NSWindow.didResignKeyNotification, object: panel)
@@ -4092,7 +4361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func closeSplit() {
         guard state.split else { return }
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: panel)
-        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        removeClickMonitor()
         state.split = false
         state.hoveredID = nil
         state.draggingURL = nil
@@ -4377,7 +4646,16 @@ extension AppDelegate {
     }
 }
 
-let app = NSApplication.shared
+/// AppKit catches errors thrown while it handles an event (a drop included), cancels that event and keeps going.
+/// Write them to the log so a cancelled drop says why.
+final class NotchApplication: NSApplication {
+    override func reportException(_ e: NSException) {
+        log("exception: \(e.name.rawValue): \(e.reason ?? "")")
+        super.reportException(e)
+    }
+}
+
+let app = NotchApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
