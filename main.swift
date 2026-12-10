@@ -7,6 +7,7 @@ import CoreLocation
 import Carbon.HIToolbox
 import AVFoundation
 import QuickLookThumbnailing
+import EventKit
 
 /// DN_SLOWMO=<n> plays the effects n times slower, for recording them frame by frame.
 let slowmo = Double(ProcessInfo.processInfo.environment["DN_SLOWMO"] ?? "") ?? 1
@@ -1070,13 +1071,6 @@ final class NotchState: ObservableObject {
     @Published var showTodos: Bool = UserDefaults.standard.object(forKey: "todos") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showTodos, forKey: "todos") }
     }
-    @Published var todoDraft = ""               // text in the "Add a task" field
-    // Time editor for one task (no @State available: these live here)
-    @Published var editingTodo: String?         // the raw line of the task being edited
-    @Published var editDue = Date()
-    @Published var editDoBy = Date()
-    @Published var editDueSet = true
-    @Published var editDoBySet = true
     @Published var hoveredZipButton: String?    // which Unzip / Extract & Clean button the pointer is on
     @Published var unzipFx: [UnzipFx] = []      // unzip effects playing
     @Published var unzipHidden: Set<URL> = []   // tiles hidden until their file lands (and the zip while it rips)
@@ -2626,8 +2620,8 @@ struct NotchView: View {
             // and while the arrival pulse or download wings use the sides.
             if !state.expanded && !state.split && state.pulse == nil && !model.items.contains(where: \.isPartial) {
                 CountWing(count: model.items.count,
-                          todoOpen: state.showTodos ? todos.items.filter { !$0.done }.count : nil,
-                          todoDone: todos.items.filter(\.done).count, notch: notch)
+                          todoOpen: state.showTodos ? todos.dueSoon.count : nil,
+                          todoDone: todos.doneToday.count, notch: notch)
                     .transition(.opacity)
             }
             notchBody      // drawn on top, so the wing's inner edge tucks under the notch
@@ -3303,252 +3297,511 @@ extension SystemStats {
 
 // MARK: - To do list (panel to the left of the files while the notch is open)
 
-/// One task line in TASKS.md: `- [ ] **Title** - Due: <when> | Do by: <when> | details`
-struct TodoItem: Identifiable, Equatable {
-    let id: Int            // line index in the file when it was read
-    let line: String       // the raw line, to check nothing changed before editing it
-    var done: Bool
-    var title: String
-    var due: String?
-    var doBy: String?
-    var details: String
-    var category = ""      // the "### Category" heading the task sits under ("" = not sorted yet)
+/// Which calendars feed the to do panel and how far ahead it looks. Lives in
+/// ~/Library/Application Support/DownloadsNotch/todo-settings.json (override with DN_TODO_SETTINGS), made with
+/// these defaults the first time and read again on every reload, so it can change without a rebuild.
+struct TodoSettings: Codable, Equatable {
+    var classesCalendar = "School"
+    var assignmentsCalendar = "Assignments"
+    var canvasCalendarContains = "(Canvas)"
+    var academicCalendarContains = "Academic"
+    var enrolledCourses = ["ECE-151", "ECE-174", "THEA-61B", "ECE-129B"]
+    var showOfficeHours = false
+    var assignmentDays = 7
+    var eventDays = 3
+    var showTasksFile = false
+
+    init() {}
+    /// A key left out of the file keeps its default.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = TodoSettings()
+        classesCalendar = try c.decodeIfPresent(String.self, forKey: .classesCalendar) ?? d.classesCalendar
+        assignmentsCalendar = try c.decodeIfPresent(String.self, forKey: .assignmentsCalendar) ?? d.assignmentsCalendar
+        canvasCalendarContains = try c.decodeIfPresent(String.self, forKey: .canvasCalendarContains) ?? d.canvasCalendarContains
+        academicCalendarContains = try c.decodeIfPresent(String.self, forKey: .academicCalendarContains) ?? d.academicCalendarContains
+        enrolledCourses = try c.decodeIfPresent([String].self, forKey: .enrolledCourses) ?? d.enrolledCourses
+        showOfficeHours = try c.decodeIfPresent(Bool.self, forKey: .showOfficeHours) ?? d.showOfficeHours
+        assignmentDays = try c.decodeIfPresent(Int.self, forKey: .assignmentDays) ?? d.assignmentDays
+        eventDays = try c.decodeIfPresent(Int.self, forKey: .eventDays) ?? d.eventDays
+        showTasksFile = try c.decodeIfPresent(Bool.self, forKey: .showTasksFile) ?? d.showTasksFile
+    }
+
+    /// Written as text so the file keeps this order and layout.
+    static let defaultFile = """
+    {
+      "classesCalendar": "School",
+      "assignmentsCalendar": "Assignments",
+      "canvasCalendarContains": "(Canvas)",
+      "academicCalendarContains": "Academic",
+      "enrolledCourses": ["ECE-151", "ECE-174", "THEA-61B", "ECE-129B"],
+      "showOfficeHours": false,
+      "assignmentDays": 7,
+      "eventDays": 3,
+      "showTasksFile": false
+    }
+
+    """
 }
 
-/// Reads and writes the ToDo folder in iCloud Drive (iCloud Drive/ToDo/TASKS.md) (override with DN_TODO_FILE). The file stays the source of truth,
-/// so Claude or a text editor can change it too; the panel reloads within a second when it changes.
+/// One line in the to do panel: a task (Assignments or Canvas), a class, an event, or a TASKS.md note.
+struct TodoItem: Identifiable, Equatable {
+    enum Kind { case task, classMeeting, event, note }
+    let id: String            // events: done key (event id + occurrence date); notes: line number
+    let kind: Kind
+    let title: String         // without the "✓ " done mark
+    let calendar: String      // calendar title ("TASKS.md" for notes)
+    let start: Date
+    let due: Date             // all-day: end of that day; timed: the start time
+    let allDay: Bool
+    var location = ""
+    var detail = ""           // notes: the Due and Do by text as written
+    var done = false
+    var doneToday = false
+    var canWrite = false      // on Assignments: done is also written to the calendar as "✓ " before the title
+    var eventID: String?      // calendarItemIdentifier, to find the event again
+    var course: String?       // enrolled course it belongs to ("ECE-151"), from a "[ECE-151-01]" code in the title
+}
+
+/// Fills the to do panel from Calendar (EventKit): today's classes, what's due soon, what's coming up.
+/// The only change the app ever makes to a calendar is "✓ " before the title of an Assignments event marked done.
+/// Done marks for read only calendars (Canvas) live in todo-done.json next to the settings.
 final class TodoStore: ObservableObject {
-    static let url = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DN_TODO_FILE"]
-                         ?? NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/ToDo/TASKS.md")
-    @Published var items: [TodoItem] = []
-    @Published var error: String?
-    @Published var categories: [String] = []   // in file order
-    private var lines: [String] = []
-    private var mtime: Date?
-    private var timer: Timer?
+    static let folder = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/DownloadsNotch")
+    static let settingsURL = ProcessInfo.processInfo.environment["DN_TODO_SETTINGS"].map { URL(fileURLWithPath: $0) }
+        ?? folder.appendingPathComponent("todo-settings.json")
+    static let doneURL = folder.appendingPathComponent("todo-done.json")
+    static let tasksURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DN_TODO_FILE"]
+                              ?? NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/ToDo/TASKS.md")
+    static let mark = "✓ "
+    static let overdueDays = 60      // how far back to look for Assignments tasks that are overdue and not done
+    /// DN_TODO_NOW=2026-12-01T09:00 pretends it is that time (local), for testing the dump on past weeks.
+    static let fakeNow: Date? = ProcessInfo.processInfo.environment["DN_TODO_NOW"].flatMap {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        return f.date(from: $0)
+    }
+    static var now: Date { fakeNow ?? Date() }
+
+    enum Access { case asking, granted, denied }
+    struct Snapshot {
+        var access = Access.asking
+        var settings = TodoSettings()
+        var classes: [TodoItem] = []
+        var dayNotes: [String] = []
+        var dueSoon: [TodoItem] = []
+        var comingUp: [TodoItem] = []
+        var doneToday: [TodoItem] = []
+        var notes: [TodoItem] = []
+        var found: [String] = []
+        var missing: [String] = []
+        var problem: String?
+    }
+
+    @Published var access = Access.asking
+    @Published var settings = TodoSettings()
+    @Published var classes: [TodoItem] = []      // today's class meetings
+    @Published var dayNotes: [String] = []       // holiday or no class day today (Academic calendar)
+    @Published var dueSoon: [TodoItem] = []      // open tasks, soonest first, overdue included
+    @Published var comingUp: [TodoItem] = []     // other events in the next few days
+    @Published var doneToday: [TodoItem] = []    // checked today; gone after midnight
+    @Published var notes: [TodoItem] = []        // TASKS.md, read only (showTasksFile)
+    @Published var found: [String] = []          // calendar titles in use
+    @Published var missing: [String] = []        // "Assignments calendar not found"
+    @Published var problem: String?
+
+    let ek = EKEventStore()
+    private let queue = DispatchQueue(label: "local.downloadsnotch.todo")   // every calendar read and write
+    private var timers: [Timer] = []
+    private var day = TodoStore.dayString(Date())
+    private var pending: DispatchWorkItem?
+    private var observer: Any?
+    private var hadAccess = false          // queue only
+    private var writeProblem: String?      // queue only: the last write to Assignments that failed
+
+    // MARK: Refreshing
 
     func start() {
-        load()
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reloadIfChanged() }
-    }
-    func stop() { timer?.invalidate(); timer = nil }
-
-    private func modDate() -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: Self.url.path))?[.modificationDate] as? Date
-    }
-    func reloadIfChanged() { if modDate() != mtime { load() } }
-
-    func load() {
-        guard let text = try? String(contentsOf: Self.url, encoding: .utf8) else {
-            error = "Can't read \(Self.url.path)"; items = []; lines = []; return
+        requestAccess { [weak self] in self?.reload() }
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: ek, queue: .main) { [weak self] _ in
+            self?.reloadSoon()
         }
-        error = nil
-        mtime = modDate()
-        lines = text.components(separatedBy: "\n")
-        var cat = ""
-        var out: [TodoItem] = []
-        for (i, l) in lines.enumerated() {
-            let t = l.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("### ") { cat = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces); continue }
-            if t.hasPrefix("## ") || t.hasPrefix("# ") { cat = ""; continue }
-            if var item = Self.parse(l, i) { item.category = cat; out.append(item) }
-        }
-        items = out
-        categories = lines.compactMap { l -> String? in
-            let t = l.trimmingCharacters(in: .whitespaces)
-            return t.hasPrefix("### ") ? String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces) : nil
-        }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        timers = [
+            Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.reload() },
+            // Right after midnight: yesterday's done items drop off and the due labels move on a day.
+            Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.checkDay() },
+        ]
     }
 
-    static func parse(_ raw: String, _ i: Int) -> TodoItem? {
-        let t = raw.trimmingCharacters(in: .whitespaces)
-        let open = t.hasPrefix("- [ ] "), closed = t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
-        guard open || closed else { return nil }
-        let rest = String(t.dropFirst(6))
-        var title = rest, tail = ""
-        if rest.hasPrefix("**"), let end = rest.range(of: "**", range: rest.index(rest.startIndex, offsetBy: 2)..<rest.endIndex) {
-            title = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])
-            tail = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if tail.hasPrefix("- ") { tail = String(tail.dropFirst(2)) }
-        }
-        var due: String?, doBy: String?, details: [String] = []
-        for part in tail.components(separatedBy: "|") {
-            let p = part.trimmingCharacters(in: .whitespaces)
-            if p.hasPrefix("Due:") { due = p.dropFirst(4).trimmingCharacters(in: .whitespaces) }
-            else if p.hasPrefix("Do by:") { doBy = p.dropFirst(6).trimmingCharacters(in: .whitespaces) }
-            else if !p.isEmpty { details.append(p) }
-        }
-        return TodoItem(id: i, line: raw, done: closed, title: title, due: due, doBy: doBy,
-                        details: details.joined(separator: " · "))
+    private func checkDay() {
+        let d = Self.dayString(Date())
+        if d != day { day = d; reload() }
     }
 
-    /// Re-read the file and find the item's current line, so an edit never lands on a line that changed.
-    private func currentIndex(of item: TodoItem) -> Int? {
-        load()
-        if item.id < lines.count, lines[item.id] == item.line { return item.id }
-        return lines.firstIndex(of: item.line)
+    /// Asks once (macOS shows its own prompt); later answers come from System Settings.
+    func requestAccess(_ then: @escaping () -> Void) {
+        guard EKEventStore.authorizationStatus(for: .event) == .notDetermined else { then(); return }
+        ek.requestFullAccessToEvents { ok, err in
+            if let err { log("todo: calendar access error \(err.localizedDescription)") }
+            log("todo: calendar access \(ok ? "granted" : "denied")")
+            DispatchQueue.main.async(execute: then)
+        }
     }
 
-    private var text: String { lines.joined(separator: "\n") }
+    /// Calendar changes arrive in bursts while syncing: wait for a quiet second.
+    func reloadSoon() {
+        pending?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.reload() }
+        pending = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: w)
+    }
 
-    /// Write the file. With an undo label, Cmd+Z can put back `before` (only if nobody changed the file since).
-    private func save(_ label: String? = nil, before: String? = nil) {
-        do {
-            let after = text
-            try after.write(to: Self.url, atomically: true, encoding: .utf8)
-            log("todo: saved")
-            if let label, let before, before != after {
-                UndoStack.shared.push(label) { [weak self] in self?.restore(before, ifStill: after) ?? false }
+    func reload(_ then: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let snap = self.read()
+            DispatchQueue.main.async { self.apply(snap); then?() }
+        }
+    }
+
+    private func apply(_ s: Snapshot) {
+        if access != s.access { access = s.access }
+        if settings != s.settings { settings = s.settings }
+        if classes != s.classes { classes = s.classes }
+        if dayNotes != s.dayNotes { dayNotes = s.dayNotes }
+        if dueSoon != s.dueSoon { dueSoon = s.dueSoon }
+        if comingUp != s.comingUp { comingUp = s.comingUp }
+        if doneToday != s.doneToday { doneToday = s.doneToday }
+        if notes != s.notes { notes = s.notes }
+        if found != s.found { found = s.found }
+        if missing != s.missing { missing = s.missing }
+        if problem != s.problem { problem = s.problem }
+    }
+
+    // MARK: Reading the calendars (on the queue)
+
+    private func read() -> Snapshot {
+        var s = Snapshot()
+        let now = Self.now
+        s.settings = loadSettings(&s.problem)
+        let set = s.settings
+        if set.showTasksFile { s.notes = Self.readTasksFile() }
+        switch EKEventStore.authorizationStatus(for: .event) {
+        case .fullAccess: s.access = .granted
+        case .notDetermined: return s
+        default: s.access = .denied; hadAccess = false; return s
+        }
+        if !hadAccess { ek.reset(); hadAccess = true }     // access granted since the store was made
+        if s.problem == nil { s.problem = writeProblem }
+
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        func dayStart(_ n: Int) -> Date { cal.date(byAdding: .day, value: n, to: today) ?? today.addingTimeInterval(Double(n) * 86400) }
+        // "The next N days" runs to the end of the Nth day after today.
+        let tasksEnd = dayStart(max(0, set.assignmentDays) + 1)
+        let eventsEnd = dayStart(max(0, set.eventDays) + 1)
+
+        // Calendars are found by title, never by id. A writable match wins over a read only one.
+        let all = ek.calendars(for: .event)
+        func pick(_ role: String, _ key: String, exact: Bool) -> EKCalendar? {
+            let hits = key.isEmpty ? [] : all.filter { exact ? $0.title == key : $0.title.localizedCaseInsensitiveContains(key) }
+            guard let c = hits.first(where: \.allowsContentModifications) ?? hits.first else {
+                s.missing.append("\(role) calendar not found"); return nil
             }
-        } catch {
-            self.error = "Couldn't save: \(error.localizedDescription)"
-            log("todo: save failed \(error)")
+            s.found.append(c.title)
+            return c
         }
-        load()
+        let school = pick(set.classesCalendar.isEmpty ? "Classes" : set.classesCalendar, set.classesCalendar, exact: true)
+        let assignments = pick(set.assignmentsCalendar.isEmpty ? "Assignments" : set.assignmentsCalendar,
+                               set.assignmentsCalendar, exact: true)
+        let canvas = pick("Canvas", set.canvasCalendarContains, exact: false)
+        let academic = pick("Academic", set.academicCalendarContains, exact: false)
+
+        func events(_ c: EKCalendar?, _ from: Date, _ to: Date) -> [EKEvent] {
+            guard let c, from < to else { return [] }
+            return ek.events(matching: ek.predicateForEvents(withStart: from, end: to, calendars: [c]))
+        }
+        let doneAt = loadDone()
+        func item(_ e: EKEvent, _ kind: TodoItem.Kind) -> TodoItem {
+            let raw = (e.title ?? "").trimmingCharacters(in: .whitespaces)
+            let marked = raw.hasPrefix("✓")
+            let title = marked ? String(raw.dropFirst()).trimmingCharacters(in: .whitespaces) : raw
+            let start: Date = e.startDate
+            let occurrence: Date = e.occurrenceDate ?? start
+            let key = (e.calendarItemExternalIdentifier ?? e.calendarItemIdentifier) + "@" + Self.iso.string(from: occurrence)
+            let due = e.isAllDay ? cal.startOfDay(for: start).addingTimeInterval(86400 - 1) : start
+            var it = TodoItem(id: key, kind: kind, title: title.isEmpty ? "(No title)" : title,
+                              calendar: e.calendar?.title ?? "", start: start, due: due, allDay: e.isAllDay)
+            it.location = (e.location ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            it.eventID = e.calendarItemIdentifier
+            it.course = Self.course(of: title, in: set.enrolledCourses)
+            it.canWrite = assignments.map { e.calendar?.calendarIdentifier == $0.calendarIdentifier && $0.allowsContentModifications } ?? false
+            let at = doneAt[key]
+            if it.canWrite {
+                // The calendar says whether it's done; the local file only says when.
+                it.done = marked
+                it.doneToday = marked && (at.map { cal.isDate($0, inSameDayAs: now) }
+                                          ?? e.lastModifiedDate.map { cal.isDate($0, inSameDayAs: now) } ?? false)
+            } else {
+                it.done = at != nil || marked
+                it.doneToday = at.map { cal.isDate($0, inSameDayAs: now) } ?? false
+            }
+            return it
+        }
+        func unique(_ items: [TodoItem]) -> [TodoItem] {
+            var seen = Set<String>()
+            return items.filter { seen.insert($0.title + "|" + Self.iso.string(from: $0.start)).inserted }
+        }
+
+        // 1. Today's classes, plus a line when the Academic calendar says there are none.
+        s.classes = unique(events(school, today, dayStart(1)).filter(Self.isClass).map { item($0, .classMeeting) })
+            .sorted { $0.start < $1.start }
+        let academicSoon = events(academic, today, eventsEnd)
+        let offToday = academicSoon.filter { $0.startDate < dayStart(1) && Self.isNoClassDay($0.title ?? "") }
+        s.dayNotes = offToday.map { ($0.title ?? "").trimmingCharacters(in: .whitespaces) }
+            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+
+        // 2. Due soon: Assignments (overdue ones too) and enrolled Canvas courses, one copy of each.
+        let mine = events(assignments, dayStart(-Self.overdueDays), tasksEnd).map { item($0, .task) }
+            .filter { $0.due >= today || !$0.done || $0.doneToday }
+        let theirs = events(canvas, today, tasksEnd).filter { e in
+            let t = (e.title ?? "").trimmingCharacters(in: .whitespaces)
+            if !set.showOfficeHours && t.lowercased().hasPrefix("office hours") { return false }
+            return Self.course(of: t, in: set.enrolledCourses) != nil
+        }.map { item($0, .task) }.filter { $0.due >= today }
+        func sameKey(_ i: TodoItem) -> String { [i.course ?? "", Self.dayString(i.due), Self.plain(i.title)].joined(separator: "|") }
+        let mineKeys = Set(mine.filter { $0.course != nil }.map(sameKey))
+        let tasks = unique(mine + theirs.filter { !mineKeys.contains(sameKey($0)) })
+        let soonest: (TodoItem, TodoItem) -> Bool = { ($0.due, $0.title) < ($1.due, $1.title) }
+        s.dueSoon = tasks.filter { !$0.done }.sorted(by: soonest)
+        s.doneToday = tasks.filter(\.doneToday).sorted(by: soonest)
+
+        // 3. Coming up: other School events and Academic dates in the next few days.
+        let schoolSoon = events(school, now, eventsEnd).filter { !Self.isClass($0) && $0.endDate > now }
+        let offKeys = Set(offToday.map { $0.calendarItemIdentifier + Self.iso.string(from: $0.startDate) })
+        let academicDates = academicSoon.filter { $0.startDate >= today
+            && !offKeys.contains($0.calendarItemIdentifier + Self.iso.string(from: $0.startDate)) }
+        s.comingUp = unique((schoolSoon + academicDates).map { item($0, .event) })
+            .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
+        return s
     }
 
-    private func restore(_ old: String, ifStill expected: String) -> Bool {
-        guard let cur = try? String(contentsOf: Self.url, encoding: .utf8), cur == expected else { return false }
-        lines = old.components(separatedBy: "\n")
-        save()
-        return true
+    // MARK: Done marks
+
+    /// Mark done or not done. Read only calendars keep the mark in todo-done.json;
+    /// Assignments also gets "✓ " written before its title, so Claude can see it.
+    func setDone(_ item: TodoItem, _ on: Bool, undoable: Bool = true) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            var rec = self.loadDone()
+            rec[item.id] = on ? Date() : nil
+            self.saveDone(rec)
+            let ok = item.canWrite ? self.writeMark(item, on) : true
+            log("todo: \(on ? "done" : "not done") \(item.title)\(ok ? "" : " (calendar write failed)")")
+            let snap = self.read()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.apply(snap)
+                guard ok, undoable else { return }
+                UndoStack.shared.push("\(on ? "check" : "uncheck") \(item.title)") { [weak self] in
+                    // Only while it still looks the way this change left it.
+                    guard let self, let cur = (self.dueSoon + self.doneToday).first(where: { $0.id == item.id }),
+                          cur.done == on else { return false }
+                    self.setDone(cur, !on, undoable: false)
+                    return true
+                }
+            }
+        }
     }
 
-    /// Times are written as "Dec 3, 2026 5:00 PM"; anything else (like "TBD") is left as text.
-    static let stored: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "MMM d, yyyy h:mm a"; return f }()
-    static func date(_ s: String?) -> Date? { s.flatMap { stored.date(from: $0) } }
-    static func show(_ s: String) -> String {
-        guard let d = stored.date(from: s) else { return s }
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
-        let thisYear = Calendar.current.isDate(d, equalTo: Date(), toGranularity: .year)
-        f.dateFormat = thisYear ? "EEE MMM d, h:mm a" : "EEE MMM d yyyy, h:mm a"
+    private func writeMark(_ item: TodoItem, _ on: Bool) -> Bool {
+        guard let id = item.eventID, let first = ek.calendarItem(withIdentifier: id) as? EKEvent else {
+            writeProblem = "Couldn't find \(item.title) in Assignments"; return false
+        }
+        var ev = first
+        if first.hasRecurrenceRules {     // a repeating event: change only this occurrence
+            let near = ek.events(matching: ek.predicateForEvents(withStart: item.start.addingTimeInterval(-60),
+                                                                 end: item.start.addingTimeInterval(60), calendars: [first.calendar]))
+            guard let one = near.first(where: { $0.calendarItemIdentifier == id && $0.startDate == item.start }) else {
+                writeProblem = "Couldn't find \(item.title) in Assignments"; return false
+            }
+            ev = one
+        }
+        let raw = (ev.title ?? "").trimmingCharacters(in: .whitespaces)
+        let bare = raw.hasPrefix("✓") ? String(raw.dropFirst()).trimmingCharacters(in: .whitespaces) : raw
+        ev.title = on ? Self.mark + bare : bare
+        do {
+            try ek.save(ev, span: .thisEvent, commit: true)
+            writeProblem = nil
+            return true
+        } catch {
+            log("todo: couldn't write to Assignments: \(error)")
+            writeProblem = "Couldn't save to Assignments: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func loadDone() -> [String: Date] {
+        guard let data = try? Data(contentsOf: Self.doneURL) else { return [:] }
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
+        return (try? d.decode([String: Date].self, from: data)) ?? [:]
+    }
+
+    private func saveDone(_ rec: [String: Date]) {
+        let cutoff = Date().addingTimeInterval(-120 * 86400)       // marks this old belong to items long gone
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+            try e.encode(rec.filter { $0.value > cutoff }).write(to: Self.doneURL, options: .atomic)
+        } catch { log("todo: couldn't save done marks: \(error)") }
+    }
+
+    // MARK: Settings and TASKS.md
+
+    static func makeSettingsFile() {
+        guard !FileManager.default.fileExists(atPath: settingsURL.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try TodoSettings.defaultFile.write(to: settingsURL, atomically: true, encoding: .utf8)
+            log("todo: made \(settingsURL.path)")
+        } catch { log("todo: couldn't make settings file: \(error)") }
+    }
+
+    private func loadSettings(_ problem: inout String?) -> TodoSettings {
+        Self.makeSettingsFile()
+        guard let data = try? Data(contentsOf: Self.settingsURL) else {
+            problem = "Can't read todo-settings.json, using defaults"; return TodoSettings()
+        }
+        do { return try JSONDecoder().decode(TodoSettings.self, from: data) } catch {
+            log("todo: settings file: \(error)")
+            problem = "todo-settings.json has a mistake, using defaults"
+            return TodoSettings()
+        }
+    }
+
+    /// TASKS.md lines (`- [ ] **Title** - Due: <when> | Do by: <when> | details`), read only.
+    static func readTasksFile() -> [TodoItem] {
+        guard let text = try? String(contentsOf: tasksURL, encoding: .utf8) else { return [] }
+        return text.components(separatedBy: "\n").enumerated().compactMap { i, raw in
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            let open = t.hasPrefix("- [ ] "), closed = t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
+            guard open || closed else { return nil }
+            let rest = String(t.dropFirst(6))
+            var title = rest, tail = ""
+            if rest.hasPrefix("**"), let end = rest.range(of: "**", range: rest.index(rest.startIndex, offsetBy: 2)..<rest.endIndex) {
+                title = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<end.lowerBound])
+                tail = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if tail.hasPrefix("- ") { tail = String(tail.dropFirst(2)) }
+            }
+            var it = TodoItem(id: "note-\(i)", kind: .note, title: title, calendar: "TASKS.md",
+                              start: .distantFuture, due: .distantFuture, allDay: true)
+            it.detail = tail.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            it.done = closed
+            return it
+        }
+    }
+
+    // MARK: Rules and labels
+
+    static let iso = ISO8601DateFormatter()
+    static func dayString(_ d: Date) -> String { fmt("yyyy-MM-dd", d) }
+    static func fmt(_ pattern: String, _ d: Date) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = pattern   // local time zone
         return f.string(from: d)
     }
-
-    /// Replace the Due and Do by parts of a task's line (nil = TBD). Other details stay as they are.
-    func setTimes(_ item: TodoItem, due: Date?, doBy: Date?) {
-        guard let i = currentIndex(of: item) else { return }
-        let before = text
-        let l = lines[i]
-        guard let end = l.range(of: "**", range: (l.range(of: "**")?.upperBound ?? l.startIndex)..<l.endIndex) else { return }
-        let head = String(l[..<end.upperBound])
-        var tail = String(l[end.upperBound...]).trimmingCharacters(in: .whitespaces)
-        if tail.hasPrefix("- ") { tail = String(tail.dropFirst(2)) }
-        let rest = tail.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("Due:") && !$0.hasPrefix("Do by:") }
-        let parts = ["Due: " + (due.map(Self.stored.string) ?? "TBD"), "Do by: " + (doBy.map(Self.stored.string) ?? "TBD")] + rest
-        lines[i] = head + " - " + parts.joined(separator: " | ")
-        save("times for \(item.title)", before: before)
+    static func daysFromToday(_ d: Date) -> Int {
+        let c = Calendar.current
+        return c.dateComponents([.day], from: c.startOfDay(for: now), to: c.startOfDay(for: d)).day ?? 0
     }
 
-    func toggle(_ item: TodoItem) {
-        guard let i = currentIndex(of: item) else { return }
-        let before = text
-        let l = lines[i]
-        if let r = l.range(of: "- [ ] ") { lines[i] = l.replacingCharacters(in: r, with: "- [x] ") }
-        else if let r = l.range(of: "- [x] ") ?? l.range(of: "- [X] ") { lines[i] = l.replacingCharacters(in: r, with: "- [ ] ") }
-        save("check \(item.title)", before: before)
+    /// A class meeting: a repeating event whose title starts with a course code ("ECE 174 Lab", "THEA 61B").
+    static func isClass(_ e: EKEvent) -> Bool {
+        guard e.hasRecurrenceRules || e.isDetached else { return false }
+        let t = (e.title ?? "").trimmingCharacters(in: .whitespaces)
+        return t.range(of: #"^[A-Za-z]+ [0-9]+[A-Za-z]?(?![A-Za-z0-9])"#, options: .regularExpression) != nil
     }
 
-    func delete(_ item: TodoItem) {
-        guard let i = currentIndex(of: item) else { return }
-        let before = text
-        lines.remove(at: i)
-        save("delete \(item.title)", before: before)
+    /// Academic calendar titles that mean no regular classes: holidays ("Labor Day", "Winter Holidays"),
+    /// campus closure, finals.
+    static func isNoClassDay(_ title: String) -> Bool {
+        let t = title.lowercased().trimmingCharacters(in: .whitespaces)
+        return ["holiday", "closure", "closed", "no class", "no instruction", "final exam", "juneteenth"].contains { t.contains($0) }
+            || t.hasSuffix(" day")
     }
 
-    /// New tasks go at the end of the "## To Do" section, in the list's format, with times left as TBD.
-    /// Returns the new line, so the panel can open the time editor for it.
-    @discardableResult
-    func add(_ title: String) -> String? {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return nil }
-        load()
-        let before = text
-        let newLine = "- [ ] **\(t)** - Due: TBD | Do by: TBD"
-        if let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "## to do" }) {
-            var at = header + 1
-            var i = header + 1
-            while i < lines.count, !lines[i].hasPrefix("## "), !lines[i].hasPrefix("### ") {
-                if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("- [") { at = i + 1 }
-                i += 1
-            }
-            lines.insert(newLine, at: at)
-        } else {
-            if lines.last == "" { lines.insert(newLine, at: lines.count - 1) } else { lines.append(newLine) }
+    /// The enrolled course a title belongs to, from its bracket code: "Homework 6 [ECE-151-01]" is "ECE-151".
+    static func course(of title: String, in enrolled: [String]) -> String? {
+        guard let open = title.lastIndex(of: "["), let close = title[open...].firstIndex(of: "]") else { return nil }
+        let code = title[title.index(after: open)..<close].trimmingCharacters(in: .whitespaces).uppercased()
+        return enrolled.first { c in
+            let c = c.trimmingCharacters(in: .whitespaces).uppercased()
+            return !c.isEmpty && (code == c || code.hasPrefix(c + "-"))
         }
-        save("add \(t)", before: before)
-        return newLine
     }
 
-    /// Move a task to the end of a "### category" section inside "## To Do" (section created if missing).
-    func move(_ item: TodoItem, to category: String) {
-        guard let from = currentIndex(of: item) else { return }
-        let before = text
-        let line = lines.remove(at: from)
-        let isHeading = { (l: String) in l.trimmingCharacters(in: .whitespaces) == "### \(category)" }
-        if let h = lines.firstIndex(where: isHeading) {
-            var at = h + 1
-            while at < lines.count, lines[at].trimmingCharacters(in: .whitespaces).hasPrefix("- [") { at += 1 }
-            lines.insert(line, at: at)
-        } else {
-            let end = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "## done" }) ?? lines.count
-            var at = end
-            while at > 0, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
-            lines.insert(contentsOf: ["", "### \(category)", line], at: at)
+    /// Title for matching copies: lowercased, without the bracket code.
+    static func plain(_ title: String) -> String {
+        var t = title
+        if let open = t.lastIndex(of: "["), let close = t[open...].firstIndex(of: "]") { t.removeSubrange(open...close) }
+        return t.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// "Overdue", "Due today", "Due tomorrow", "Due Fri", then "Due Dec 17" a week or more out.
+    static func dueLabel(_ i: TodoItem) -> String {
+        let n = daysFromToday(i.due)
+        if !i.done && i.due < now { return n == 0 ? "Overdue" : "Overdue, \(fmt("MMM d", i.due))" }
+        switch n {
+        case 0: return "Due today"
+        case 1: return "Due tomorrow"
+        case 2...6: return "Due " + fmt("EEE", i.due)
+        default: return "Due " + fmt("MMM d", i.due)
         }
-        save("move \(item.title)", before: before)
+    }
+    static func dueTime(_ i: TodoItem) -> String { i.allDay ? "" : fmt("h:mm a", i.due) }
+
+    /// Coming up: "Today", "Tomorrow" or the weekday, then the time.
+    static func whenLabel(_ i: TodoItem) -> String {
+        let n = daysFromToday(max(i.start, Calendar.current.startOfDay(for: now)))
+        let day = n <= 0 ? "Today" : n == 1 ? "Tomorrow" : fmt("EEE", i.start)
+        return i.allDay ? day : day + " " + fmt("h:mm a", i.start)
     }
 
-    /// Delete every checked task (any section).
-    func clearDone(undoable: Bool = true) {
-        load()
-        let before = text
-        let doneIdx = lines.indices.filter { Self.parse(lines[$0], $0)?.done == true }
-        guard !doneIdx.isEmpty else { return }
-        for i in doneIdx.reversed() { lines.remove(at: i) }
-        log("todo: cleared \(doneIdx.count) checked")
-        save(undoable ? "clear checked" : nil, before: before)
+    static func openCalendar(_ item: TodoItem?) {
+        if let id = item?.eventID?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let url = URL(string: "ical://ekevent/\(id)?method=show&options=more"), NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Calendar.app"))
     }
 
-    /// Checked tasks only last for the day they were checked: on the first check after midnight
-    /// (or the first launch on a new day) they are deleted. Called every minute by the app.
-    static let dayKey = "todoCleanDay"
-    func clearDoneIfNewDay() {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        let today = f.string(from: Date())
-        let last = UserDefaults.standard.string(forKey: Self.dayKey)
-        UserDefaults.standard.set(today, forKey: Self.dayKey)
-        if let last, last != today { clearDone(undoable: false) }
+    /// DN_PREVIEW=todos-dump: the groups as the panel would show them, to the log (and stdout).
+    func dump() {
+        var out = ["todos-dump: now \(Self.fmt("EEE MMM d yyyy h:mm a", Self.now)), access \(access)",
+                   "calendars found: " + (found.isEmpty ? "none" : found.joined(separator: ", "))]
+        out += missing
+        if let problem { out.append("problem: \(problem)") }
+        func group(_ name: String, _ items: [TodoItem], _ info: (TodoItem) -> String) {
+            out.append("\(name) (\(items.count))")
+            out += items.map { "  \($0.title) | \($0.calendar) | \(info($0))" }
+        }
+        out += dayNotes.map { "No classes today: \($0)" }
+        group("Today's classes", classes) { Self.fmt("h:mm a", $0.start) + ($0.location.isEmpty ? "" : " | \($0.location)") }
+        group("Due soon", dueSoon) { Self.dueLabel($0) + " | " + (Self.dueTime($0).isEmpty ? "all day" : Self.dueTime($0)) }
+        group("Coming up", comingUp) { Self.whenLabel($0) }
+        group("Done today", doneToday) { Self.dueLabel($0) + " | " + (Self.dueTime($0).isEmpty ? "all day" : Self.dueTime($0)) }
+        if settings.showTasksFile { group("Notes", notes) { $0.detail } }
+        for l in out { log(l); print(l) }
     }
 }
 
+/// A task in Due soon or Done today: click the circle to mark it done.
 struct TodoRow: View {
     let item: TodoItem
     @ObservedObject var store: TodoStore
-    @ObservedObject var state: NotchState
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            rowBody
-            if state.editingTodo == item.line { TimeEditor(item: item, store: store, state: state) }
-        }
-    }
-    func beginEdit() {
-        let five = Calendar.current.date(bySettingHour: 17, minute: 0, second: 0, of: Date()) ?? Date()
-        state.editDue = TodoStore.date(item.due) ?? five
-        state.editDoBy = TodoStore.date(item.doBy) ?? TodoStore.date(item.due) ?? five
-        state.editDueSet = true
-        state.editDoBySet = true
-        state.editingTodo = item.line
-    }
-    var overdue: Bool { !item.done && (TodoStore.date(item.due).map { $0 < Date() } ?? false) }
-    var rowBody: some View {
-        let when = [item.due.map { "Due \(TodoStore.show($0))" }, item.doBy.map { "Do by \(TodoStore.show($0))" }]
-            .compactMap { $0 }.joined(separator: " · ")
-        return HStack(alignment: .top, spacing: 9) {
-            Button { store.toggle(item) } label: {
+        let overdue = !item.done && item.due < TodoStore.now
+        let time = TodoStore.dueTime(item)
+        HStack(alignment: .top, spacing: 9) {
+            Button { store.setDone(item, !item.done) } label: {
                 Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15))
                     .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
@@ -3561,77 +3814,77 @@ struct TodoRow: View {
                     .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
                     .strikethrough(item.done, color: Palette.todoDone.opacity(0.7))
                     .lineLimit(2)
-                Button { state.editingTodo == item.line ? (state.editingTodo = nil) : beginEdit() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock").font(.system(size: 9))
-                        Text(when.isEmpty ? "Set times" : when).lineLimit(1)
-                        if overdue { Text("overdue").fontWeight(.semibold).foregroundColor(Palette.todoOpen) }
-                    }
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.45))
-                    .contentShape(Rectangle())
+                HStack(spacing: 4) {
+                    Text(TodoStore.dueLabel(item))
+                        .fontWeight(overdue ? .semibold : .regular)
+                        .foregroundColor(overdue ? Palette.todoOpen : .white.opacity(0.45))
+                    if !time.isEmpty { Text(time) }
+                    Text("· " + (item.course ?? item.calendar))
                 }
-                .buttonStyle(.plain)
-                .help("Set the due and do by times")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.45))
+                .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
-        .help(item.details.isEmpty ? item.title : item.details)
+        .help(item.calendar)
         .contextMenu {
-            Button(item.done ? "Mark as not done" : "Mark as done") { store.toggle(item) }
-            Button("Set times…") { beginEdit() }
-            Menu("Move to") {
-                ForEach(store.categories.filter { $0 != item.category }, id: \.self) { c in
-                    Button(c) { store.move(item, to: c) }
-                }
-            }
-            Button("Delete", role: .destructive) { store.delete(item) }
+            Button(item.done ? "Mark as not done" : "Mark as done") { store.setDone(item, !item.done) }
+            Button("Open in Calendar") { TodoStore.openCalendar(item) }
         }
     }
 }
 
-/// Inline editor under a task: a date and time for Due and for Do by, each can be left as TBD.
-struct TimeEditor: View {
+/// A class or an event: nothing to check off.
+struct TodoEventRow: View {
     let item: TodoItem
-    @ObservedObject var store: TodoStore
-    @ObservedObject var state: NotchState
+    let when: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            line("Due", $state.editDue, $state.editDueSet)
-            line("Do by", $state.editDoBy, $state.editDoBySet)
-            HStack {
-                Spacer()
-                Button("Cancel") { state.editingTodo = nil }
-                Button("Save") {
-                    store.setTimes(item, due: state.editDueSet ? state.editDue : nil,
-                                   doBy: state.editDoBySet ? state.editDoBy : nil)
-                    state.editingTodo = nil
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-            .controlSize(.small)
-        }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
-        .padding(.leading, 24)
-    }
-    func line(_ label: String, _ date: Binding<Date>, _ on: Binding<Bool>) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(.system(size: 11)).foregroundColor(.white.opacity(0.7)).frame(width: 38, alignment: .leading)
-            if on.wrappedValue {
-                DatePicker("", selection: date, displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden()
-                    .datePickerStyle(.stepperField)
-                    .controlSize(.small)
-                Button { on.wrappedValue = false } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundColor(.white.opacity(0.4)).help("Set to TBD")
-            } else {
-                Text("TBD").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
-                Button("Set") { on.wrappedValue = true }.controlSize(.small)
+        let over = item.kind == .classMeeting && item.start < TodoStore.now   // classes that already started are dimmed
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: item.kind == .classMeeting ? "book.closed" : "calendar")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.5))
+                .frame(width: 15, height: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(over ? 0.45 : 0.9))
+                    .lineLimit(2)
+                Text([when, item.location].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.45))
+                    .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
+        .contentShape(Rectangle())
+        .help(item.calendar)
+        .contextMenu { Button("Open in Calendar") { TodoStore.openCalendar(item) } }
+    }
+}
+
+/// A TASKS.md line, read only.
+struct TodoNoteRow: View {
+    let item: TodoItem
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "note.text").font(.system(size: 11)).foregroundColor(.white.opacity(0.5)).frame(width: 15, height: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(item.done ? 0.4 : 0.8))
+                    .strikethrough(item.done)
+                    .lineLimit(2)
+                if !item.detail.isEmpty {
+                    Text(item.detail).font(.system(size: 10)).foregroundColor(.white.opacity(0.45)).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .contextMenu { Button("Open TASKS.md") { NSWorkspace.shared.open(TodoStore.tasksURL) } }
     }
 }
 
@@ -3639,16 +3892,16 @@ struct TodoPanel: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var state: NotchState
     var body: some View {
-        let open = store.items.filter { !$0.done }, done = store.items.filter(\.done)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("To Do").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
-                Text("\(open.count)").font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.5))
+                Text("\(store.dueSoon.count)").font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.5))
                 Spacer()
                 Menu {
-                    Button("Clear checked items now") { store.clearDone() }
-                        .disabled(done.isEmpty)
-                    Button("Open TASKS.md") { NSWorkspace.shared.open(TodoStore.url) }
+                    Button("Open to do settings") { TodoStore.makeSettingsFile(); NSWorkspace.shared.open(TodoStore.settingsURL) }
+                    Button("Open Calendar") { TodoStore.openCalendar(nil) }
+                    Button("Reload") { store.reload() }
+                    if store.settings.showTasksFile { Button("Open TASKS.md") { NSWorkspace.shared.open(TodoStore.tasksURL) } }
                 } label: {
                     Image(systemName: "ellipsis").foregroundColor(.white.opacity(0.8))
                 }
@@ -3658,53 +3911,67 @@ struct TodoPanel: View {
             }
             .frame(height: 22)
 
-            if let e = store.error {
-                Text(e).font(.system(size: 11)).foregroundColor(.orange)
-            }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 9) {
-                    if open.isEmpty && store.error == nil {
-                        Text("Nothing to do.").font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
+                    switch store.access {
+                    case .asking:
+                        quiet("Waiting for calendar access…")
+                    case .denied:
+                        Text("Calendar access is off, so this list can't read your calendars.")
+                            .font(.system(size: 11)).foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Open Privacy & Security") {
+                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                                NSWorkspace.shared.open(u)
+                            }
+                        }
+                        .controlSize(.small)
+                    case .granted:
+                        calendarGroups
                     }
-                    let groups = ([""] + store.categories).filter { c in open.contains { $0.category == c } }
-                    ForEach(groups, id: \.self) { c in
-                        Text(c.isEmpty ? "Not sorted" : c)
-                            .font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.5))
-                            .padding(.top, 2)
-                        ForEach(open.filter { $0.category == c }) { TodoRow(item: $0, store: store, state: state) }
+                    if store.settings.showTasksFile {
+                        heading("Notes")
+                        if store.notes.isEmpty { quiet("Nothing in TASKS.md.") }
+                        ForEach(store.notes) { TodoNoteRow(item: $0) }
                     }
-                    if !done.isEmpty {
-                        Text("Done today · clears at midnight").font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.35))
-                            .padding(.top, 4)
-                        ForEach(done) { TodoRow(item: $0, store: store, state: state) }
+                    if !store.doneToday.isEmpty {
+                        heading("Done today · clears at midnight", 0.35)
+                        ForEach(store.doneToday) { TodoRow(item: $0, store: store) }
                     }
+                    if let p = store.problem {
+                        Text(p).font(.system(size: 10)).foregroundColor(.orange).padding(.top, 4)
+                    }
+                    ForEach(store.missing, id: \.self) { quiet($0) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            HStack(spacing: 8) {
-                Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.5))
-                TextField("Add a task", text: $state.todoDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white)
-                    .onSubmit {
-                        // A new task has no times yet: open its time editor right away.
-                        if let line = store.add(state.todoDraft), let item = store.items.first(where: { $0.line == line }) {
-                            let five = Calendar.current.date(bySettingHour: 17, minute: 0, second: 0, of: Date()) ?? Date()
-                            state.editDue = five; state.editDoBy = five
-                            state.editDueSet = true; state.editDoBySet = true
-                            state.editingTodo = item.line
-                        }
-                        state.todoDraft = ""
-                    }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.07)))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder var calendarGroups: some View {
+        heading("Today's classes")
+        ForEach(store.dayNotes, id: \.self) { n in
+            Text(n).font(.system(size: 11, weight: .medium)).foregroundColor(Palette.todoDone)
+        }
+        if store.classes.isEmpty { quiet("No classes today.") }
+        ForEach(store.classes) { TodoEventRow(item: $0, when: TodoStore.fmt("h:mm a", $0.start)) }
+
+        heading("Due soon")
+        if store.dueSoon.isEmpty { quiet("Nothing due in the next \(store.settings.assignmentDays) days.") }
+        ForEach(store.dueSoon) { TodoRow(item: $0, store: store) }
+
+        heading("Coming up")
+        if store.comingUp.isEmpty { quiet("Nothing in the next \(store.settings.eventDays) days.") }
+        ForEach(store.comingUp) { TodoEventRow(item: $0, when: TodoStore.whenLabel($0)) }
+    }
+
+    func heading(_ s: String, _ opacity: Double = 0.5) -> some View {
+        Text(s).font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(opacity)).padding(.top, 2)
+    }
+    func quiet(_ s: String) -> some View {
+        Text(s).font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
     }
 }
 
@@ -3801,14 +4068,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Sound.warmUp()
         buildPanel()
         todos.start()                                // live all the time: the top bar shows the counts
-        todos.clearDoneIfNewDay()                    // checked tasks are deleted once the day is over
-        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.todos.clearDoneIfNewDay() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
-            if self.panel.firstResponder is NSTextView { return e }               // typing in "Add a task"
+            if self.panel.firstResponder is NSTextView { return e }               // typing in a text field
             if e.keyCode == 49, self.togglePreview() { return nil }                // Space: Quick Look
             if e.keyCode == 53, self.escapePressed() { return nil }               // Esc
             return e
@@ -3816,10 +4081,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let preview = ProcessInfo.processInfo.environment["DN_PREVIEW"] {
             switch preview {
             case "split": openSplit()
-            case "todoedit":                   // split view with the time editor open on the first open task
-                openSplit()
-                todos.load()
-                if let first = todos.items.first(where: { !$0.done }) { state.editingTodo = first.line }
+            case "todos-dump":                 // reads the calendars, writes the to do groups to the log, quits
+                todos.requestAccess { [weak self] in
+                    self?.todos.reload { self?.todos.dump(); NSApp.terminate(nil) }
+                }
             case "pulse": showPulse(Pulse(kind: .arrival, icon: model.items.first.map { model.icon(for: $0.url) }))
             case "clean": showPulse(Pulse(kind: .clean, icon: nil))
             case "openclose":                  // opens the single panel a moment after launch, then closes it (for recordings)
@@ -4085,7 +4350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.frozenSingle = nil
         holdAfterMerge = false
         removeClickMonitor()
-        if on { model.reload() }
+        if on { model.reload(); todos.reload() }
         state.expanded = on
         panel.ignoresMouseEvents = !on
         if on {
@@ -4224,6 +4489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func openSplit() {
         state.draggingURL = nil
         model.reload()
+        todos.reload()
         state.hoveredID = nil
         state.split = true
         panel.ignoresMouseEvents = false
@@ -4340,10 +4606,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func undoPressed() {
-        state.editingTodo = nil
         if UndoStack.shared.undo() != nil {
             if state.soundsOn { NSSound(named: "Pop")?.play() }
-            model.reload(); todos.load()
+            model.reload()
         } else {
             NSSound.beep()
         }
