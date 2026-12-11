@@ -3303,7 +3303,7 @@ extension SystemStats {
 struct TodoSettings: Codable, Equatable {
     var classesCalendar = "School"
     var assignmentsCalendar = "Assignments"
-    var canvasCalendarContains = "(Canvas)"
+    var canvasCalendarContains = "Canvas"          // Google calls it "Luca Guiga Calendar (Canvas)", the Mac "Canvas Assignments"
     var academicCalendarContains = "Academic"
     var enrolledCourses = ["ECE-151", "ECE-174", "THEA-61B", "ECE-129B"]
     var showOfficeHours = false
@@ -3332,7 +3332,7 @@ struct TodoSettings: Codable, Equatable {
     {
       "classesCalendar": "School",
       "assignmentsCalendar": "Assignments",
-      "canvasCalendarContains": "(Canvas)",
+      "canvasCalendarContains": "Canvas",
       "academicCalendarContains": "Academic",
       "enrolledCourses": ["ECE-151", "ECE-174", "THEA-61B", "ECE-129B"],
       "showOfficeHours": false,
