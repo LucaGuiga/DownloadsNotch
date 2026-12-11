@@ -3576,10 +3576,11 @@ final class TodoStore: ObservableObject {
         s.dueSoon = tasks.filter { !$0.done }.sorted(by: soonest)
         s.doneToday = tasks.filter(\.doneToday).sorted(by: soonest)
 
-        // 3. Coming up: other School events and Academic dates in the next few days.
+        // 3. Coming up: other School events, and Academic days off and first days of classes in the next few days
+        //    (the registrar's deadlines and "quarter ends" dates are left out).
         let schoolSoon = events(school, now, eventsEnd).filter { !Self.isClass($0) && $0.endDate > now }
         let offKeys = Set(offToday.map { $0.calendarItemIdentifier + Self.iso.string(from: $0.startDate) })
-        let academicDates = academicSoon.filter { $0.startDate >= today
+        let academicDates = academicSoon.filter { $0.startDate >= today && Self.isKeyDate($0.title ?? "")
             && !offKeys.contains($0.calendarItemIdentifier + Self.iso.string(from: $0.startDate)) }
         s.comingUp = unique((schoolSoon + academicDates).map { item($0, .event) })
             .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
@@ -3590,7 +3591,7 @@ final class TodoStore: ObservableObject {
 
     /// Mark done or not done. Read only calendars keep the mark in todo-done.json;
     /// Assignments also gets "✓ " written before its title, so Claude can see it.
-    func setDone(_ item: TodoItem, _ on: Bool, undoable: Bool = true) {
+    func setDone(_ item: TodoItem, _ on: Bool, undoable: Bool = true, then: (() -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
             var rec = self.loadDone()
@@ -3602,6 +3603,7 @@ final class TodoStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.apply(snap)
+                defer { then?() }
                 guard ok, undoable else { return }
                 UndoStack.shared.push("\(on ? "check" : "uncheck") \(item.title)") { [weak self] in
                     // Only while it still looks the way this change left it.
@@ -3724,6 +3726,17 @@ final class TodoStore: ObservableObject {
 
     /// Academic calendar titles that mean no regular classes: holidays ("Labor Day", "Winter Holidays"),
     /// campus closure, finals.
+    /// Academic dates worth seeing ahead: days off, and the first day of instruction.
+    static func isKeyDate(_ title: String) -> Bool {
+        isNoClassDay(title) || title.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix("instruction begins")
+    }
+
+    /// The event's title as saved in the calendar database (with any "✓ "), read with a fresh store. For tests.
+    func storedTitle(_ item: TodoItem) -> String {
+        guard let id = item.eventID else { return "(no event)" }
+        return (EKEventStore().calendarItem(withIdentifier: id) as? EKEvent)?.title ?? "(not found)"
+    }
+
     static func isNoClassDay(_ title: String) -> Bool {
         let t = title.lowercased().trimmingCharacters(in: .whitespaces)
         return ["holiday", "closure", "closed", "no class", "no instruction", "final exam", "juneteenth"].contains { t.contains($0) }
@@ -4081,6 +4094,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let preview = ProcessInfo.processInfo.environment["DN_PREVIEW"] {
             switch preview {
             case "split": openSplit()
+            case "todos-toggle":               // marks a writable Due soon item done (DN_TODO_PICK: part of its title),
+                                               // then Cmd+Z; groups and saved titles go to the log, then quits
+                func say(_ s: String) { log("todos-toggle: " + s); print("todos-toggle: " + s) }
+                todos.requestAccess { [weak self] in
+                    guard let self else { return }
+                    self.todos.reload {
+                        let want = ProcessInfo.processInfo.environment["DN_TODO_PICK"] ?? ""
+                        guard let it = self.todos.dueSoon.first(where: { $0.canWrite && (want.isEmpty || $0.title.contains(want)) }) else {
+                            say("no Assignments item in Due soon to test"); NSApp.terminate(nil); return
+                        }
+                        say("before, saved title: \(self.todos.storedTitle(it))")
+                        self.todos.setDone(it, true) {
+                            say("after marking done, saved title: \(self.todos.storedTitle(it))")
+                            self.todos.dump()
+                            say("Cmd+Z undid: \(UndoStack.shared.undo() ?? "nothing")")
+                            self.todos.reload {
+                                say("after undo, saved title: \(self.todos.storedTitle(it))")
+                                self.todos.dump()
+                                NSApp.terminate(nil)
+                            }
+                        }
+                    }
+                }
             case "todos-dump":                 // reads the calendars, writes the to do groups to the log, quits
                 todos.requestAccess { [weak self] in
                     self?.todos.reload { self?.todos.dump(); NSApp.terminate(nil) }
