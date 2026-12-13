@@ -1304,15 +1304,17 @@ struct ProgressRing: View {
 struct CountWing: View {
     let count: Int
     let todoOpen: Int?      // nil when the to do list is turned off
+    let todoSoon: Int       // Coming up events (gold), so a day with only events doesn't read as empty
     let todoDone: Int
     let notch: CGSize
     var body: some View {
         let tuck: CGFloat = 12                     // part hidden under the notch, so the join is seamless
         let slot: CGFloat = 22                     // one number (fits 3 digits)
-        let width = todoOpen == nil ? Layout.countWing : Layout.countWing + slot * 2
+        let width = todoOpen == nil ? Layout.countWing : Layout.countWing + slot * 3
         HStack(spacing: 0) {
             if let todoOpen {
                 num(todoOpen, Palette.todoOpen).frame(width: slot)
+                num(todoSoon, Palette.gold).frame(width: slot)
                 num(todoDone, Palette.todoDone).frame(width: slot)
             }
             num(count, .white.opacity(0.85)).frame(width: todoOpen == nil ? Layout.countWing : slot + 6)
@@ -2621,6 +2623,7 @@ struct NotchView: View {
             if !state.expanded && !state.split && state.pulse == nil && !model.items.contains(where: \.isPartial) {
                 CountWing(count: model.items.count,
                           todoOpen: state.showTodos ? todos.dueSoon.count : nil,
+                          todoSoon: todos.comingUp.count,
                           todoDone: todos.doneToday.count, notch: notch)
                     .transition(.opacity)
             }
