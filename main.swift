@@ -1245,6 +1245,7 @@ enum Palette {
     static let green = Color(red: 0.35, green: 0.9, blue: 0.5)
     static let todoOpen = Color(red: 1.0, green: 0.42, blue: 0.40)   // to do: not done (red)
     static let todoDone = Color(red: 0.38, green: 0.66, blue: 1.0)   // to do: checked (blue)
+    static let todoFar = Color(red: 0.35, green: 0.85, blue: 1.0)    // to do: far out, shown early by the project rule (light cyan)
     static let gold = Color(red: 1, green: 0.84, blue: 0.35)
 }
 
@@ -3375,6 +3376,7 @@ struct TodoItem: Identifiable, Equatable {
     var canWrite = false      // on Assignments: done is also written to the calendar as "✓ " before the title
     var eventID: String?      // calendarItemIdentifier, to find the event again
     var course: String?       // enrolled course it belongs to ("ECE-151"), from a "[ECE-151-01]" code in the title
+    var early = false         // past the usual window, shown only because "project" is in the title: drawn in todoFar
 }
 
 /// Fills the to do panel from Calendar (EventKit): today's classes, what's due soon, what's coming up.
@@ -3569,6 +3571,8 @@ final class TodoStore: ObservableObject {
             }
             return it
         }
+        // Far out: starts after the usual window ends, so only the project rule let it in.
+        func tagEarly(_ i: TodoItem, _ usualEnd: Date) -> TodoItem { var i = i; i.early = i.start >= usualEnd; return i }
         func unique(_ items: [TodoItem]) -> [TodoItem] {
             var seen = Set<String>()
             return items.filter { seen.insert($0.title + "|" + Self.iso.string(from: $0.start)).inserted }
@@ -3584,14 +3588,14 @@ final class TodoStore: ObservableObject {
 
         // 2. Due soon: Assignments (overdue ones too) and enrolled Canvas courses, one copy of each.
         let mine = events(assignments, dayStart(-Self.overdueDays), max(tasksEnd, projectEnd))
-            .filter { inReach($0, tasksEnd) }.map { item($0, .task) }
+            .filter { inReach($0, tasksEnd) }.map { tagEarly(item($0, .task), tasksEnd) }
             .filter { $0.due >= today || !$0.done || $0.doneToday }
         let theirs = events(canvas, today, max(tasksEnd, projectEnd)).filter { e in
             guard inReach(e, tasksEnd) else { return false }
             let t = (e.title ?? "").trimmingCharacters(in: .whitespaces)
             if !set.showOfficeHours && t.lowercased().hasPrefix("office hours") { return false }
             return Self.course(of: t, in: set.enrolledCourses) != nil
-        }.map { item($0, .task) }.filter { $0.due >= today }
+        }.map { tagEarly(item($0, .task), tasksEnd) }.filter { $0.due >= today }
         func sameKey(_ i: TodoItem) -> String { [i.course ?? "", Self.dayString(i.due), Self.plain(i.title)].joined(separator: "|") }
         let mineKeys = Set(mine.filter { $0.course != nil }.map(sameKey))
         let tasks = unique(mine + theirs.filter { !mineKeys.contains(sameKey($0)) })
@@ -3606,7 +3610,7 @@ final class TodoStore: ObservableObject {
         let offKeys = Set(offToday.map { $0.calendarItemIdentifier + Self.iso.string(from: $0.startDate) })
         let academicDates = academicSoon.filter { $0.startDate >= today && Self.isKeyDate($0.title ?? "")
             && !offKeys.contains($0.calendarItemIdentifier + Self.iso.string(from: $0.startDate)) }
-        s.comingUp = unique((schoolSoon + academicDates).map { item($0, .event) })
+        s.comingUp = unique((schoolSoon + academicDates).map { tagEarly(item($0, .event), eventsEnd) })
             .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
 
         // 4. The closed notch glows on a day with a meeting still ahead, and pulses from an hour before it until it ends.
@@ -3815,11 +3819,13 @@ final class TodoStore: ObservableObject {
         }
     }
     static func dueTime(_ i: TodoItem) -> String { i.allDay ? "" : fmt("h:mm a", i.due) }
+    /// The chip on a far out row: "in 11 days".
+    static func farLabel(_ i: TodoItem) -> String { "in \(daysFromToday(i.kind == .task ? i.due : i.start)) days" }
 
-    /// Coming up: "Today", "Tomorrow" or the weekday, then the time.
+    /// Coming up: "Today", "Tomorrow" or the weekday, "Dec 24" a week or more out, then the time.
     static func whenLabel(_ i: TodoItem) -> String {
         let n = daysFromToday(max(i.start, Calendar.current.startOfDay(for: now)))
-        let day = n <= 0 ? "Today" : n == 1 ? "Tomorrow" : fmt("EEE", i.start)
+        let day = n <= 0 ? "Today" : n == 1 ? "Tomorrow" : n <= 6 ? fmt("EEE", i.start) : fmt("MMM d", i.start)
         return i.allDay ? day : day + " " + fmt("h:mm a", i.start)
     }
 
@@ -3839,7 +3845,8 @@ final class TodoStore: ObservableObject {
             out.append("\(name) (\(items.count))")
             out += items.map { i in
                 let tag = Self.isMeeting(i.title) ? (Self.meetingPulses(i) ? " | meeting, pulsing" : " | meeting") : ""
-                return "  \(i.title) | \(i.calendar) | \(info(i))" + tag
+                let far = i.early ? " | far out, \(Self.farLabel(i))" : ""
+                return "  \(i.title) | \(i.calendar) | \(info(i))" + tag + far
             }
         }
         out.append("meeting glow on the closed notch: \(meeting)")
@@ -3894,28 +3901,44 @@ struct MeetingGlow: ViewModifier {
     }
 }
 
+/// "in 11 days" on a far out row, in light cyan, so it can't pass for one due this week.
+struct FarChip: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundColor(Palette.todoFar)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(Capsule().fill(Palette.todoFar.opacity(0.16)))
+            .overlay(Capsule().strokeBorder(Palette.todoFar.opacity(0.45), lineWidth: 0.6))
+    }
+}
+
 /// A task in Due soon or Done today: click the circle to mark it done.
 struct TodoRow: View {
     let item: TodoItem
     @ObservedObject var store: TodoStore
     var body: some View {
         let overdue = !item.done && item.due < TodoStore.now
+        let far = !item.done && item.early
+        let ink = item.done ? Palette.todoDone : far ? Palette.todoFar : Palette.todoOpen
         let time = TodoStore.dueTime(item)
         HStack(alignment: .top, spacing: 9) {
             Button { store.setDone(item, !item.done) } label: {
-                Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                Image(systemName: item.done ? "checkmark.circle.fill" : far ? "circle.dashed" : "circle")
                     .font(.system(size: 15))
-                    .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
+                    .foregroundColor(ink)
             }
             .buttonStyle(.plain)
             .help(item.done ? "Mark as not done" : "Mark as done")
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(item.done ? Palette.todoDone : Palette.todoOpen)
+                    .foregroundColor(ink)
                     .strikethrough(item.done, color: Palette.todoDone.opacity(0.7))
                     .lineLimit(2)
                 HStack(spacing: 4) {
+                    if far { FarChip(text: TodoStore.farLabel(item)) }
                     Text(TodoStore.dueLabel(item))
                         .fontWeight(overdue ? .semibold : .regular)
                         .foregroundColor(overdue ? Palette.todoOpen : .white.opacity(0.45))
@@ -3945,17 +3968,21 @@ struct TodoEventRow: View {
     var body: some View {
         let over = item.kind == .classMeeting && item.start < TodoStore.now   // classes that already started are dimmed
         let meeting = TodoStore.isMeeting(item.title)
+        let far = item.early
         HStack(alignment: .top, spacing: 9) {
-            Image(systemName: meeting ? "person.2.fill" : item.kind == .classMeeting ? "book.closed" : "calendar")
+            Image(systemName: meeting ? "person.2.fill" : far ? "calendar.badge.clock" : item.kind == .classMeeting ? "book.closed" : "calendar")
                 .font(.system(size: meeting ? 10 : 11))
-                .foregroundColor(meeting ? Palette.gold : .white.opacity(0.5))
+                .foregroundColor(meeting ? Palette.gold : far ? Palette.todoFar : .white.opacity(0.5))
                 .frame(width: 15, height: 15)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white.opacity(over ? 0.45 : 0.9))
+                    .foregroundColor(far ? Palette.todoFar : .white.opacity(over ? 0.45 : 0.9))
                     .lineLimit(2)
-                Text([when, item.location].filter { !$0.isEmpty }.joined(separator: " · "))
+                HStack(spacing: 4) {
+                    if far { FarChip(text: TodoStore.farLabel(item)) }
+                    Text([when, item.location].filter { !$0.isEmpty }.joined(separator: " · "))
+                }
                     .font(.system(size: 10))
                     .foregroundColor(.white.opacity(0.45))
                     .lineLimit(1)
