@@ -3409,6 +3409,7 @@ final class TodoStore: ObservableObject {
         var doneToday: [TodoItem] = []
         var notes: [TodoItem] = []
         var meeting = MeetingAlert.none
+        var nextChange: Date?
         var found: [String] = []
         var missing: [String] = []
         var problem: String?
@@ -3423,6 +3424,7 @@ final class TodoStore: ObservableObject {
     @Published var doneToday: [TodoItem] = []    // checked today; gone after midnight
     @Published var notes: [TodoItem] = []        // TASKS.md, read only (showTasksFile)
     @Published var meeting = MeetingAlert.none   // a meeting still ahead today: the closed notch glows
+    @Published var hoveredTodo: String?          // the Coming up row under the pointer shows its x (no @State available)
     @Published var found: [String] = []          // calendar titles in use
     @Published var missing: [String] = []        // "Assignments calendar not found"
     @Published var problem: String?
@@ -3433,6 +3435,9 @@ final class TodoStore: ObservableObject {
     private var day = TodoStore.dayString(Date())
     private var pending: DispatchWorkItem?
     private var observer: Any?
+    private var wakeObserver: Any?
+    private var nextTimer: Timer?          // one reload the moment something shown changes (an event ends)
+    private(set) var nextChange: Date?
     private var hadAccess = false          // queue only
     private var writeProblem: String?      // queue only: the last write to Assignments that failed
 
@@ -3442,6 +3447,11 @@ final class TodoStore: ObservableObject {
         requestAccess { [weak self] in self?.reload() }
         guard observer == nil else { return }
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: ek, queue: .main) { [weak self] _ in
+            self?.reloadSoon()
+        }
+        // After sleep the list may be hours old: read again as soon as the Mac wakes.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                                         object: nil, queue: .main) { [weak self] _ in
             self?.reloadSoon()
         }
         timers = [
@@ -3495,6 +3505,19 @@ final class TodoStore: ObservableObject {
         if found != s.found { found = s.found }
         if missing != s.missing { missing = s.missing }
         if problem != s.problem { problem = s.problem }
+        schedule(s.nextChange)
+    }
+
+    /// One reload a second after `at`, so a meeting leaves the list when it ends, not up to 5 minutes later.
+    /// Added for every run loop mode, so scrolling the panel doesn't hold it back. The 5 minute timer stays as a backstop.
+    private func schedule(_ at: Date?) {
+        nextTimer?.invalidate(); nextTimer = nil
+        nextChange = at
+        guard Self.fakeNow == nil, let at else { return }
+        let t = Timer(fire: max(at, Date()).addingTimeInterval(1), interval: 0, repeats: false) { [weak self] _ in self?.reload() }
+        t.tolerance = 1
+        RunLoop.main.add(t, forMode: .common)
+        nextTimer = t
     }
 
     // MARK: Reading the calendars (on the queue)
@@ -3610,12 +3633,20 @@ final class TodoStore: ObservableObject {
         let offKeys = Set(offToday.map { $0.calendarItemIdentifier + Self.iso.string(from: $0.startDate) })
         let academicDates = academicSoon.filter { $0.startDate >= today && Self.isKeyDate($0.title ?? "")
             && !offKeys.contains($0.calendarItemIdentifier + Self.iso.string(from: $0.startDate)) }
-        s.comingUp = unique((schoolSoon + academicDates).map { tagEarly(item($0, .event), eventsEnd) })
+        // An event hidden with its x (a done mark in todo-done.json) stays out, along with its glow and count.
+        s.comingUp = unique((schoolSoon + academicDates).map { tagEarly(item($0, .event), eventsEnd) }).filter { !$0.done }
             .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
 
         // 4. The closed notch glows on a day with a meeting still ahead, and pulses from an hour before it until it ends.
         let todays = (s.comingUp + s.dueSoon).filter { Self.isMeeting($0.title) && cal.isDate($0.start, inSameDayAs: now) && ($0.end ?? $0.due) > now }
         s.meeting = todays.contains { $0.allDay || $0.start.timeIntervalSince(now) <= 3600 } ? .soon : todays.isEmpty ? .none : .today
+
+        // 5. Read again the moment something shown changes: an event ends and leaves Coming up, a class starts and dims,
+        //    a task's time passes and it turns Overdue, a meeting's last hour starts and the closed notch breathes.
+        let moments = (s.classes + s.dueSoon + s.comingUp).flatMap { i in
+            [i.start, i.due, i.end ?? i.due] + (Self.isMeeting(i.title) ? [i.start.addingTimeInterval(-3600)] : [])
+        }
+        s.nextChange = moments.filter { $0 > now }.min()
         return s
     }
 
@@ -3630,16 +3661,20 @@ final class TodoStore: ObservableObject {
             rec[item.id] = on ? Date() : nil
             self.saveDone(rec)
             let ok = item.canWrite ? self.writeMark(item, on) : true
-            log("todo: \(on ? "done" : "not done") \(item.title)\(ok ? "" : " (calendar write failed)")")
+            let event = item.kind == .event
+            log("todo: \(event ? (on ? "hid" : "unhid") : (on ? "done" : "not done")) \(item.title)\(ok ? "" : " (calendar write failed)")")
             let snap = self.read()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.apply(snap)
                 defer { then?() }
                 guard ok, undoable else { return }
-                UndoStack.shared.push("\(on ? "check" : "uncheck") \(item.title)") { [weak self] in
+                UndoStack.shared.push("\(event ? (on ? "hide" : "unhide") : (on ? "check" : "uncheck")) \(item.title)") { [weak self] in
+                    guard let self else { return false }
+                    // A hidden event lives only in todo-done.json, so putting it back is always safe.
+                    if event { self.setDone(item, !on, undoable: false); return true }
                     // Only while it still looks the way this change left it.
-                    guard let self, let cur = (self.dueSoon + self.doneToday).first(where: { $0.id == item.id }),
+                    guard let cur = (self.dueSoon + self.doneToday).first(where: { $0.id == item.id }),
                           cur.done == on else { return false }
                     self.setDone(cur, !on, undoable: false)
                     return true
@@ -3647,6 +3682,9 @@ final class TodoStore: ObservableObject {
             }
         }
     }
+
+    /// Click away an event in Coming up (only this occurrence). Cmd+Z brings it back.
+    func hide(_ item: TodoItem) { setDone(item, true) }
 
     private func writeMark(_ item: TodoItem, _ on: Bool) -> Bool {
         guard let id = item.eventID, let first = ek.calendarItem(withIdentifier: id) as? EKEvent else {
@@ -3850,6 +3888,7 @@ final class TodoStore: ObservableObject {
             }
         }
         out.append("meeting glow on the closed notch: \(meeting)")
+        out.append("next reload: " + (nextChange.map { Self.fmt("EEE MMM d h:mm:ss a", $0) } ?? "only the 5 minute timer"))
         out += dayNotes.map { "No classes today: \($0)" }
         group("Today's classes", classes) { Self.fmt("h:mm a", $0.start) + ($0.location.isEmpty ? "" : " | \($0.location)") }
         group("Due soon", dueSoon) { Self.dueLabel($0) + " | " + (Self.dueTime($0).isEmpty ? "all day" : Self.dueTime($0)) }
@@ -3961,10 +4000,12 @@ struct TodoRow: View {
     }
 }
 
-/// A class or an event: nothing to check off.
+/// A class or an event: nothing to check off. Coming up rows (given the store) show an x on hover to hide them.
 struct TodoEventRow: View {
     let item: TodoItem
     let when: String
+    var store: TodoStore? = nil
+    var hover = false
     var body: some View {
         let over = item.kind == .classMeeting && item.start < TodoStore.now   // classes that already started are dimmed
         let meeting = TodoStore.isMeeting(item.title)
@@ -3988,11 +4029,32 @@ struct TodoEventRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            if let store {
+                Button { store.hoveredTodo = nil; store.hide(item) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white.opacity(0.6))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(hover ? 1 : 0)
+                .allowsHitTesting(hover)
+                .help("Hide this one (\(when)). Cmd+Z brings it back.")
+            }
         }
         .contentShape(Rectangle())
+        .onHover { inside in
+            guard let store else { return }
+            if inside { store.hoveredTodo = item.id } else if store.hoveredTodo == item.id { store.hoveredTodo = nil }
+        }
+        .animation(.easeOut(duration: 0.12), value: hover)
         .modifier(MeetingGlow(on: meeting, pulse: TodoStore.meetingPulses(item)))
         .help(item.calendar)
-        .contextMenu { Button("Open in Calendar") { TodoStore.openCalendar(item) } }
+        .contextMenu {
+            if let store { Button("Hide this one") { store.hide(item) } }
+            Button("Open in Calendar") { TodoStore.openCalendar(item) }
+        }
     }
 }
 
@@ -4095,7 +4157,7 @@ struct TodoPanel: View {
 
         heading("Coming up")
         if store.comingUp.isEmpty { quiet("Nothing in the next \(store.settings.eventDays) days.") }
-        ForEach(store.comingUp) { TodoEventRow(item: $0, when: TodoStore.whenLabel($0)) }
+        ForEach(store.comingUp) { TodoEventRow(item: $0, when: TodoStore.whenLabel($0), store: store, hover: store.hoveredTodo == $0.id) }
     }
 
     func heading(_ s: String, _ opacity: Double = 0.5) -> some View {
@@ -4232,6 +4294,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 self.todos.dump()
                                 NSApp.terminate(nil)
                             }
+                        }
+                    }
+                }
+            case "todos-hide":                 // hides a Coming up event (DN_TODO_PICK: part of its title), then Cmd+Z;
+                                               // the groups after each step go to the log, then quits
+                func say(_ s: String) { log("todos-hide: " + s); print("todos-hide: " + s) }
+                todos.requestAccess { [weak self] in
+                    guard let self else { return }
+                    self.todos.reload {
+                        let want = ProcessInfo.processInfo.environment["DN_TODO_PICK"] ?? ""
+                        guard let it = self.todos.comingUp.first(where: { want.isEmpty || $0.title.contains(want) }) else {
+                            say("nothing in Coming up to test"); NSApp.terminate(nil); return
+                        }
+                        say("hiding \(it.title) (\(TodoStore.whenLabel(it)))")
+                        self.todos.setDone(it, true) {
+                            self.todos.dump()
+                            say("Cmd+Z undid: \(UndoStack.shared.undo() ?? "nothing")")
+                            self.todos.reload { self.todos.dump(); NSApp.terminate(nil) }
                         }
                     }
                 }
@@ -4504,7 +4584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.frozenSingle = nil
         holdAfterMerge = false
         removeClickMonitor()
-        if on { model.reload(); todos.reload() }
+        if on { model.reload(); todos.reload() } else { todos.hoveredTodo = nil }
         state.expanded = on
         panel.ignoresMouseEvents = !on
         if on {
@@ -4783,6 +4863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         removeClickMonitor()
         state.split = false
         state.hoveredID = nil
+        todos.hoveredTodo = nil
         state.draggingURL = nil
         state.teleports.removeAll()
         state.teleporting.removeAll()
