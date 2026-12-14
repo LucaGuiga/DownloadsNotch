@@ -1305,6 +1305,7 @@ struct CountWing: View {
     let count: Int
     let todoOpen: Int?      // nil when the to do list is turned off
     let todoSoon: Int       // Coming up events (gold), so a day with only events doesn't read as empty
+    var meeting = MeetingAlert.none   // a gold glow behind that number: still today, breathing when it's near
     let todoDone: Int
     let notch: CGSize
     var body: some View {
@@ -1315,6 +1316,12 @@ struct CountWing: View {
             if let todoOpen {
                 num(todoOpen, Palette.todoOpen).frame(width: slot)
                 num(todoSoon, Palette.gold).frame(width: slot)
+                    .background {
+                        if meeting != .none {
+                            GoldBreath(shape: Capsule().fill(Palette.gold.opacity(0.55)).frame(width: 18, height: 14).blur(radius: 4),
+                                       pulse: meeting == .soon)
+                        }
+                    }
                 num(todoDone, Palette.todoDone).frame(width: slot)
             }
             num(count, .white.opacity(0.85)).frame(width: todoOpen == nil ? Layout.countWing : slot + 6)
@@ -2623,7 +2630,7 @@ struct NotchView: View {
             if !state.expanded && !state.split && state.pulse == nil && !model.items.contains(where: \.isPartial) {
                 CountWing(count: model.items.count,
                           todoOpen: state.showTodos ? todos.dueSoon.count : nil,
-                          todoSoon: todos.comingUp.count,
+                          todoSoon: todos.comingUp.count, meeting: todos.meeting,
                           todoDone: todos.doneToday.count, notch: notch)
                     .transition(.opacity)
             }
@@ -3312,6 +3319,7 @@ struct TodoSettings: Codable, Equatable {
     var showOfficeHours = false
     var assignmentDays = 7
     var eventDays = 3
+    var projectDays = 14                          // anything with "project" in its title shows this far ahead
     var showTasksFile = false
 
     init() {}
@@ -3327,6 +3335,7 @@ struct TodoSettings: Codable, Equatable {
         showOfficeHours = try c.decodeIfPresent(Bool.self, forKey: .showOfficeHours) ?? d.showOfficeHours
         assignmentDays = try c.decodeIfPresent(Int.self, forKey: .assignmentDays) ?? d.assignmentDays
         eventDays = try c.decodeIfPresent(Int.self, forKey: .eventDays) ?? d.eventDays
+        projectDays = try c.decodeIfPresent(Int.self, forKey: .projectDays) ?? d.projectDays
         showTasksFile = try c.decodeIfPresent(Bool.self, forKey: .showTasksFile) ?? d.showTasksFile
     }
 
@@ -3341,6 +3350,7 @@ struct TodoSettings: Codable, Equatable {
       "showOfficeHours": false,
       "assignmentDays": 7,
       "eventDays": 3,
+      "projectDays": 14,
       "showTasksFile": false
     }
 
@@ -3357,6 +3367,7 @@ struct TodoItem: Identifiable, Equatable {
     let start: Date
     let due: Date             // all-day: end of that day; timed: the start time
     let allDay: Bool
+    var end: Date?            // events: when it ends (a meeting stops glowing then)
     var location = ""
     var detail = ""           // notes: the Due and Do by text as written
     var done = false
@@ -3395,6 +3406,7 @@ final class TodoStore: ObservableObject {
         var comingUp: [TodoItem] = []
         var doneToday: [TodoItem] = []
         var notes: [TodoItem] = []
+        var meeting = MeetingAlert.none
         var found: [String] = []
         var missing: [String] = []
         var problem: String?
@@ -3408,6 +3420,7 @@ final class TodoStore: ObservableObject {
     @Published var comingUp: [TodoItem] = []     // other events in the next few days
     @Published var doneToday: [TodoItem] = []    // checked today; gone after midnight
     @Published var notes: [TodoItem] = []        // TASKS.md, read only (showTasksFile)
+    @Published var meeting = MeetingAlert.none   // a meeting still ahead today: the closed notch glows
     @Published var found: [String] = []          // calendar titles in use
     @Published var missing: [String] = []        // "Assignments calendar not found"
     @Published var problem: String?
@@ -3476,6 +3489,7 @@ final class TodoStore: ObservableObject {
         if comingUp != s.comingUp { comingUp = s.comingUp }
         if doneToday != s.doneToday { doneToday = s.doneToday }
         if notes != s.notes { notes = s.notes }
+        if meeting != s.meeting { meeting = s.meeting }
         if found != s.found { found = s.found }
         if missing != s.missing { missing = s.missing }
         if problem != s.problem { problem = s.problem }
@@ -3503,6 +3517,9 @@ final class TodoStore: ObservableObject {
         // "The next N days" runs to the end of the Nth day after today.
         let tasksEnd = dayStart(max(0, set.assignmentDays) + 1)
         let eventsEnd = dayStart(max(0, set.eventDays) + 1)
+        // Anything with "project" in its title shows from further out (projectDays), in Due soon and Coming up.
+        let projectEnd = dayStart(max(0, set.projectDays) + 1)
+        func inReach(_ e: EKEvent, _ end: Date) -> Bool { e.startDate < end || (e.startDate < projectEnd && Self.isProject(e.title ?? "")) }
 
         // Calendars are found by title, never by id. A writable match wins over a read only one.
         let all = ek.calendars(for: .event)
@@ -3535,6 +3552,7 @@ final class TodoStore: ObservableObject {
             let due = e.isAllDay ? cal.startOfDay(for: start).addingTimeInterval(86400 - 1) : start
             var it = TodoItem(id: key, kind: kind, title: title.isEmpty ? "(No title)" : title,
                               calendar: e.calendar?.title ?? "", start: start, due: due, allDay: e.isAllDay)
+            it.end = e.endDate
             it.location = (e.location ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             it.eventID = e.calendarItemIdentifier
             it.course = Self.course(of: title, in: set.enrolledCourses)
@@ -3565,9 +3583,11 @@ final class TodoStore: ObservableObject {
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
 
         // 2. Due soon: Assignments (overdue ones too) and enrolled Canvas courses, one copy of each.
-        let mine = events(assignments, dayStart(-Self.overdueDays), tasksEnd).map { item($0, .task) }
+        let mine = events(assignments, dayStart(-Self.overdueDays), max(tasksEnd, projectEnd))
+            .filter { inReach($0, tasksEnd) }.map { item($0, .task) }
             .filter { $0.due >= today || !$0.done || $0.doneToday }
-        let theirs = events(canvas, today, tasksEnd).filter { e in
+        let theirs = events(canvas, today, max(tasksEnd, projectEnd)).filter { e in
+            guard inReach(e, tasksEnd) else { return false }
             let t = (e.title ?? "").trimmingCharacters(in: .whitespaces)
             if !set.showOfficeHours && t.lowercased().hasPrefix("office hours") { return false }
             return Self.course(of: t, in: set.enrolledCourses) != nil
@@ -3581,12 +3601,17 @@ final class TodoStore: ObservableObject {
 
         // 3. Coming up: other School events, and Academic days off and first days of classes in the next few days
         //    (the registrar's deadlines and "quarter ends" dates are left out).
-        let schoolSoon = events(school, now, eventsEnd).filter { !Self.isClass($0) && $0.endDate > now }
+        let schoolSoon = events(school, now, max(eventsEnd, projectEnd))
+            .filter { !Self.isClass($0) && $0.endDate > now && inReach($0, eventsEnd) }
         let offKeys = Set(offToday.map { $0.calendarItemIdentifier + Self.iso.string(from: $0.startDate) })
         let academicDates = academicSoon.filter { $0.startDate >= today && Self.isKeyDate($0.title ?? "")
             && !offKeys.contains($0.calendarItemIdentifier + Self.iso.string(from: $0.startDate)) }
         s.comingUp = unique((schoolSoon + academicDates).map { item($0, .event) })
             .sorted { ($0.start, $0.title) < ($1.start, $1.title) }
+
+        // 4. The closed notch glows on a day with a meeting still ahead, and pulses from an hour before it until it ends.
+        let todays = (s.comingUp + s.dueSoon).filter { Self.isMeeting($0.title) && cal.isDate($0.start, inSameDayAs: now) && ($0.end ?? $0.due) > now }
+        s.meeting = todays.contains { $0.allDay || $0.start.timeIntervalSince(now) <= 3600 } ? .soon : todays.isEmpty ? .none : .today
         return s
     }
 
@@ -3720,6 +3745,21 @@ final class TodoStore: ObservableObject {
         return c.dateComponents([.day], from: c.startOfDay(for: now), to: c.startOfDay(for: d)).day ?? 0
     }
 
+    /// "meeting" anywhere in the title ("IEEE Club meeting", "Meeting with Dr. Lee"): the row glows.
+    static func isMeeting(_ title: String) -> Bool {
+        title.range(of: #"\bmeeting"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// "project" anywhere in the title ("IEEE prototype project"): shows projectDays ahead instead of the usual window.
+    static func isProject(_ title: String) -> Bool {
+        title.range(of: #"\bproject"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// A meeting row pulses while the meeting is still ahead today; on later days it glows without moving.
+    static func meetingPulses(_ i: TodoItem) -> Bool {
+        Calendar.current.isDate(i.start, inSameDayAs: now) && (i.end ?? i.due) > now
+    }
+
     /// A class meeting: a repeating event whose title starts with a course code ("ECE 174 Lab", "THEA 61B").
     static func isClass(_ e: EKEvent) -> Bool {
         guard e.hasRecurrenceRules || e.isDetached else { return false }
@@ -3797,8 +3837,12 @@ final class TodoStore: ObservableObject {
         if let problem { out.append("problem: \(problem)") }
         func group(_ name: String, _ items: [TodoItem], _ info: (TodoItem) -> String) {
             out.append("\(name) (\(items.count))")
-            out += items.map { "  \($0.title) | \($0.calendar) | \(info($0))" }
+            out += items.map { i in
+                let tag = Self.isMeeting(i.title) ? (Self.meetingPulses(i) ? " | meeting, pulsing" : " | meeting") : ""
+                return "  \(i.title) | \(i.calendar) | \(info(i))" + tag
+            }
         }
+        out.append("meeting glow on the closed notch: \(meeting)")
         out += dayNotes.map { "No classes today: \($0)" }
         group("Today's classes", classes) { Self.fmt("h:mm a", $0.start) + ($0.location.isEmpty ? "" : " | \($0.location)") }
         group("Due soon", dueSoon) { Self.dueLabel($0) + " | " + (Self.dueTime($0).isEmpty ? "all day" : Self.dueTime($0)) }
@@ -3806,6 +3850,47 @@ final class TodoStore: ObservableObject {
         group("Done today", doneToday) { Self.dueLabel($0) + " | " + (Self.dueTime($0).isEmpty ? "all day" : Self.dueTime($0)) }
         if settings.showTasksFile { group("Notes", notes) { $0.detail } }
         for l in out { log(l); print(l) }
+    }
+}
+
+/// What the closed notch shows for today's meetings: nothing, a still gold glow, or a pulse (an hour before until it ends).
+enum MeetingAlert: Equatable { case none, today, soon }
+
+/// A slow gold breath: only its opacity moves, about 1.4 s each way. Holds still with Reduce Motion.
+struct GoldBreath<S: View>: View {
+    let shape: S
+    let pulse: Bool
+    var body: some View {
+        if pulse && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            shape.phaseAnimator([0.25, 1.0]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 1.4) }
+        } else {
+            shape.opacity(pulse ? 0.8 : 0.45)
+        }
+    }
+}
+
+/// A meeting row: a gold outline and wash, and while the meeting is still ahead today, a breathing glow.
+/// The row keeps its place: the frame grows out to the sides, the words don't move.
+struct MeetingGlow: ViewModifier {
+    let on: Bool
+    let pulse: Bool
+    func body(content: Content) -> some View {
+        if on {
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            content
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .background {
+                    ZStack {
+                        shape.fill(Palette.gold.opacity(0.08))
+                        GoldBreath(shape: shape.strokeBorder(Palette.gold, lineWidth: 1.2)
+                                    .shadow(color: Palette.gold.opacity(0.7), radius: 6), pulse: pulse)
+                    }
+                }
+                .padding(.horizontal, -6)
+        } else {
+            content
+        }
     }
 }
 
@@ -3844,6 +3929,7 @@ struct TodoRow: View {
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
+        .modifier(MeetingGlow(on: !item.done && TodoStore.isMeeting(item.title), pulse: TodoStore.meetingPulses(item)))
         .help(item.calendar)
         .contextMenu {
             Button(item.done ? "Mark as not done" : "Mark as done") { store.setDone(item, !item.done) }
@@ -3858,10 +3944,11 @@ struct TodoEventRow: View {
     let when: String
     var body: some View {
         let over = item.kind == .classMeeting && item.start < TodoStore.now   // classes that already started are dimmed
+        let meeting = TodoStore.isMeeting(item.title)
         HStack(alignment: .top, spacing: 9) {
-            Image(systemName: item.kind == .classMeeting ? "book.closed" : "calendar")
-                .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.5))
+            Image(systemName: meeting ? "person.2.fill" : item.kind == .classMeeting ? "book.closed" : "calendar")
+                .font(.system(size: meeting ? 10 : 11))
+                .foregroundColor(meeting ? Palette.gold : .white.opacity(0.5))
                 .frame(width: 15, height: 15)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -3876,6 +3963,7 @@ struct TodoEventRow: View {
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
+        .modifier(MeetingGlow(on: meeting, pulse: TodoStore.meetingPulses(item)))
         .help(item.calendar)
         .contextMenu { Button("Open in Calendar") { TodoStore.openCalendar(item) } }
     }
